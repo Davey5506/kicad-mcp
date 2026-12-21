@@ -14,4 +14,18 @@ Python only moves data between Claude, KiCad and Rust. Any decision or computati
 
 ## Checks before a PR
 
-`cargo test`, `cargo clippy -- -D warnings`, `maturin develop`, `pytest`.
+`cargo test`, `cargo clippy --all-targets -- -D warnings`, `maturin develop`, `pytest`.
+
+When you change `schematic.rs`, `netlist.rs`, `bus.rs` or `board.rs`, also run the
+demo check: download KiCad's demos (gitlab.com/kicad/code/kicad/-/tree/master/demos)
+into a folder outside the repo, then
+`KICAD_DEMO_DIR=<folder> cargo test --release --test demo_projects -- --ignored --nocapture`.
+It must report no errors. Do not commit the demo files.
+
+## Netlist rules learned from KiCad's output
+
+* Pins join a wire only at its ends; wire ends, junctions and labels join anywhere along it.
+* Hierarchical and local labels with the same text in one sheet are one net.
+* Only `power_in` pins of power symbols name a net, by the symbol's value. PWR_FLAG pins do not.
+* Bus aliases apply project-wide. A bus sheet pin maps onto the parent bus by member key, or by position when the names differ.
+* Auto names prefer non-passive pins, then named pins, then the smallest name string. Multi-unit parts add the unit letter (`U1A`).

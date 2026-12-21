@@ -14,7 +14,7 @@ class FakeLink:
 
 
 def call_status(facts: Facts) -> dict:
-    server = create_server(FakeLink(facts))
+    server = create_server(FakeLink(facts), preload=False)
     tools = {t.name for t in asyncio.run(server.list_tools())}
     assert "status" in tools
     result = asyncio.run(server.call_tool("status", {}))

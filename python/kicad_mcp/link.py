@@ -27,8 +27,23 @@ class Facts:
         return dict(self.__dict__)
 
 
+@dataclass
+class DesignInputs:
+    """What the Rust core needs to read the design, in the shape `_core.read_design` takes."""
+
+    project_path: str | None = None
+    project_name: str | None = None
+    board_filename: str | None = None
+    board_text: str | None = None
+
+    def as_kwargs(self) -> dict[str, Any]:
+        return dict(self.__dict__)
+
+
 class Link(Protocol):
     def collect(self) -> Facts: ...
+
+    def design_inputs(self) -> DesignInputs: ...
 
 
 class KiCadLink:
@@ -77,3 +92,23 @@ class KiCadLink:
             boards=[d.board_filename for d in boards],
             schematics=[d.sheet_path.path_human_readable or "/" for d in schematics],
         )
+
+    def design_inputs(self) -> DesignInputs:
+        """Fetches the open board as text, which includes unsaved edits, and the project location."""
+        try:
+            board = self._connect().get_board()
+        except Exception:
+            self._kicad = None
+            raise
+        doc = board.document
+        inputs = DesignInputs(
+            project_path=doc.project.path or None,
+            project_name=doc.project.name or None,
+            board_filename=doc.board_filename or None,
+        )
+        try:
+            inputs.board_text = board.get_as_string()
+        except Exception:
+            # Older KiCad builds lack this call; the core falls back to the saved file.
+            inputs.board_text = None
+        return inputs

@@ -19,8 +19,8 @@ See the [KiCad IPC API docs](https://dev-docs.kicad.org/en/apis-and-binding/ipc-
 | Step | What | State |
 | --- | --- | --- |
 | 1 | Scaffold Python shell, Rust core and the `status` tool | done |
-| 2 | Read schematic and board into one design model on startup | next |
-| 3 | Edit the live board, run DRC, ERC and exports | planned |
+| 2 | Read schematic and board into one design model on startup | done |
+| 3 | Edit the live board, run DRC, ERC and exports | next |
 | 4 | KiCad 11 schematic source, packaging | planned |
 
 ## Tools
@@ -28,6 +28,34 @@ See the [KiCad IPC API docs](https://dev-docs.kicad.org/en/apis-and-binding/ipc-
 | Tool | Does |
 | --- | --- |
 | `status` | Says whether KiCad is reachable, what is open and what this version supports. |
+| `design_snapshot` | Summarizes the schematic and live board: size, layers, parts, nets and every place they disagree. Claude reads this first. |
+| `get_component` | One part as the schematic and board see it, with its pins, nets and position. |
+| `get_net` | One net: schematic pins and labels, board pads, tracks, vias and zones. |
+| `list_components` | Parts with value, footprint and position, filtered by text. |
+| `list_nets` | Nets with pin counts and copper, filtered by text. |
+| `design_findings` | Every schematic and board mismatch, by severity. |
+
+The server reads the design as soon as it starts and keeps that copy until
+`design_snapshot` is called with `refresh=true`.
+
+## How the design is read
+
+* **Board**: KiCad sends the open board over IPC in `.kicad_pcb` form, so
+  unsaved edits are included. If that fails, the saved file is read instead
+  and the snapshot says so.
+* **Schematic**: the Rust core reads the `.kicad_sch` files, follows the sheet
+  hierarchy and works out the nets itself: wires, junctions, local, global and
+  hierarchical labels, power symbols, hidden power pins, multi-unit parts,
+  buses, bus groups and bus aliases.
+* **Checks**: parts are matched to footprints by their link path, then by
+  reference. Nets are compared pad by pad in both directions, so a board net
+  that splits a schematic net, or joins two of them, is reported as an error.
+
+The netlist has been checked against 11 of KiCad's own demo projects, from 15
+to 1,508 parts: every pad lands on the same net KiCad put it on. Names that
+KiCad makes up for unlabelled nets, such as `Net-(R1-Pad2)`, sometimes differ
+from KiCad's choice, so those nets are compared by their pads, not by name.
+To rerun that check, see `tests/demo_projects.rs`.
 
 ## Set up (Windows)
 
@@ -69,7 +97,14 @@ pytest                     # Python layer, no KiCad needed
 ## Layout
 
 ```
-src/                 Rust core (compat.rs, status.rs) and its PyO3 bindings (lib.rs)
+src/                 Rust core and its PyO3 bindings (lib.rs)
+  sexpr.rs           KiCad s-expression parser
+  schematic.rs       .kicad_sch reader
+  netlist.rs, bus.rs hierarchy, connectivity and net names
+  board.rs           .kicad_pcb reader
+  design.rs          schematic and board merge and checks
+  project.rs         finds the project files and loads everything
+  views.rs           JSON the tools return
 python/kicad_mcp/    MCP server (server.py) and the KiCad connection (link.py)
-tests/               Python tests, which use a fake KiCad link
+tests/               Python tests (fake KiCad link), Rust fixture and demo checks
 ```

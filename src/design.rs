@@ -1,0 +1,354 @@
+//! Merges the schematic and the board into one design model and checks
+//! that they agree.
+
+use std::collections::{BTreeMap, HashMap};
+
+use crate::board::{Board, Footprint};
+use crate::netlist::{Component, Net, Netlist};
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    Error,
+    Warning,
+    Info,
+}
+
+impl Severity {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+            Severity::Info => "info",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Finding {
+    pub severity: Severity,
+    pub kind: &'static str,
+    pub message: String,
+}
+
+/// One part, as the schematic and the board each see it.
+#[derive(Debug, Clone)]
+pub struct Part {
+    pub reference: String,
+    pub schematic: Option<Component>,
+    pub board: Option<Footprint>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NetView {
+    pub name: String,
+    pub schematic: Option<Net>,
+    /// Pads on the board that carry this net, as (reference, pad).
+    pub board_pads: Vec<(String, String)>,
+    pub track_count: usize,
+    pub track_length_mm: f64,
+    pub via_count: usize,
+    pub zone_layers: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Design {
+    pub netlist: Option<Netlist>,
+    pub board: Board,
+    pub parts: BTreeMap<String, Part>,
+    pub nets: BTreeMap<String, NetView>,
+    pub findings: Vec<Finding>,
+}
+
+fn auto_named(net: &str) -> bool {
+    net.starts_with("Net-(") || net.starts_with("unconnected-(")
+}
+
+pub fn natural(reference: &str) -> (String, u64, String) {
+    let k = crate::netlist::natural_key(reference, "");
+    (k.0, k.1, k.2)
+}
+
+pub fn build(netlist: Option<Netlist>, board: Board) -> Design {
+    let mut findings = Vec::new();
+    let mut parts: BTreeMap<String, Part> = BTreeMap::new();
+
+    // Match footprints to symbols by their link path first, then by reference.
+    let mut by_path: HashMap<&str, usize> = HashMap::new();
+    let mut by_ref: HashMap<&str, usize> = HashMap::new();
+    for (i, f) in board.footprints.iter().enumerate() {
+        if !f.path.is_empty() {
+            by_path.insert(f.path.as_str(), i);
+        }
+        by_ref.insert(f.reference.as_str(), i);
+    }
+    let mut used = vec![false; board.footprints.len()];
+    if let Some(nl) = &netlist {
+        for c in &nl.components {
+            let hit = by_path
+                .get(c.board_path.as_str())
+                .or_else(|| by_ref.get(c.reference.as_str()))
+                .copied()
+                .filter(|&i| !used[i]);
+            if let Some(i) = hit {
+                used[i] = true;
+            }
+            let fp = hit.map(|i| board.footprints[i].clone());
+            match &fp {
+                None if c.on_board => findings.push(Finding {
+                    severity: Severity::Error,
+                    kind: "missing_on_board",
+                    message: format!(
+                        "{} ({}) is in the schematic but not on the board.",
+                        c.reference, c.value
+                    ),
+                }),
+                Some(f) => {
+                    if f.reference != c.reference {
+                        findings.push(Finding {
+                            severity: Severity::Warning,
+                            kind: "reference_mismatch",
+                            message: format!(
+                                "Schematic {} is {} on the board. Update the PCB from the schematic.",
+                                c.reference, f.reference
+                            ),
+                        });
+                    }
+                    if f.value != c.value {
+                        findings.push(Finding {
+                            severity: Severity::Warning,
+                            kind: "value_mismatch",
+                            message: format!(
+                                "{} is {} in the schematic but {} on the board.",
+                                c.reference, c.value, f.value
+                            ),
+                        });
+                    }
+                    if !c.footprint.is_empty() && f.footprint != c.footprint {
+                        findings.push(Finding {
+                            severity: Severity::Warning,
+                            kind: "footprint_mismatch",
+                            message: format!(
+                                "{} uses footprint {} in the schematic but {} on the board.",
+                                c.reference, c.footprint, f.footprint
+                            ),
+                        });
+                    }
+                }
+                None => {}
+            }
+            if c.footprint.is_empty() && c.on_board {
+                findings.push(Finding {
+                    severity: Severity::Warning,
+                    kind: "no_footprint",
+                    message: format!(
+                        "{} has no footprint assigned in the schematic.",
+                        c.reference
+                    ),
+                });
+            }
+            parts.insert(
+                c.reference.clone(),
+                Part {
+                    reference: c.reference.clone(),
+                    schematic: Some(c.clone()),
+                    board: fp,
+                },
+            );
+        }
+    }
+    for (i, f) in board.footprints.iter().enumerate() {
+        if used[i] {
+            continue;
+        }
+        if netlist.is_some() && !f.board_only && !f.reference.is_empty() {
+            findings.push(Finding {
+                severity: Severity::Warning,
+                kind: "extra_on_board",
+                message: format!(
+                    "{} ({}) is on the board but not in the schematic.",
+                    f.reference, f.value
+                ),
+            });
+        }
+        let key = if parts.contains_key(&f.reference) {
+            format!("{}#{i}", f.reference)
+        } else {
+            f.reference.clone()
+        };
+        parts.insert(
+            key,
+            Part {
+                reference: f.reference.clone(),
+                schematic: None,
+                board: Some(f.clone()),
+            },
+        );
+    }
+
+    // Pad lookup by schematic reference, so renamed parts still line up.
+    let mut pad_net: HashMap<(String, String), String> = HashMap::new();
+    let mut nets: BTreeMap<String, NetView> = BTreeMap::new();
+    let view = |name: &str| NetView {
+        name: name.to_string(),
+        schematic: None,
+        board_pads: Vec::new(),
+        track_count: 0,
+        track_length_mm: 0.0,
+        via_count: 0,
+        zone_layers: Vec::new(),
+    };
+    for p in parts.values() {
+        if let Some(f) = &p.board {
+            for pad in &f.pads {
+                pad_net.insert((p.reference.clone(), pad.number.clone()), pad.net.clone());
+                if !pad.net.is_empty() {
+                    nets.entry(pad.net.clone())
+                        .or_insert_with(|| view(&pad.net))
+                        .board_pads
+                        .push((f.reference.clone(), pad.number.clone()));
+                }
+            }
+        }
+    }
+    for (name, c) in &board.copper {
+        let v = nets.entry(name.clone()).or_insert_with(|| view(name));
+        v.track_count = c.track_count;
+        v.track_length_mm = c.track_length_mm;
+        v.via_count = c.via_count;
+        v.zone_layers = c.zone_layers.clone();
+        v.zone_layers.sort();
+        v.zone_layers.dedup();
+    }
+
+    if let Some(nl) = &netlist {
+        let mut renamed = Vec::new();
+        for net in &nl.nets {
+            let mut on_board: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+            for n in &net.nodes {
+                let Some(part) = parts.get(&n.reference) else {
+                    continue;
+                };
+                if part.board.is_none() {
+                    continue;
+                }
+                match pad_net.get(&(n.reference.clone(), n.pin.clone())) {
+                    Some(b) => on_board
+                        .entry(b.as_str())
+                        .or_default()
+                        .push(format!("{}.{}", n.reference, n.pin)),
+                    None => findings.push(Finding {
+                        severity: Severity::Warning,
+                        kind: "missing_pad",
+                        message: format!(
+                            "Pin {}.{} has no matching pad on the board footprint.",
+                            n.reference, n.pin
+                        ),
+                    }),
+                }
+            }
+            let connected = on_board.keys().filter(|k| !k.is_empty()).count();
+            if net.nodes.len() > 1 && (connected > 1 || on_board.contains_key("")) {
+                let detail: Vec<String> = on_board
+                    .iter()
+                    .map(|(b, pads)| {
+                        format!(
+                            "{} on {}",
+                            pads.join(", "),
+                            if b.is_empty() { "no net" } else { b }
+                        )
+                    })
+                    .collect();
+                findings.push(Finding {
+                    severity: Severity::Error,
+                    kind: "net_mismatch",
+                    message: format!(
+                        "Net {} is split on the board: {}.",
+                        net.name,
+                        detail.join("; ")
+                    ),
+                });
+            } else if connected == 1 {
+                let b = *on_board.keys().next().unwrap();
+                if b != net.name && !(auto_named(b) && auto_named(&net.name)) {
+                    renamed.push(format!("{} is {} on the board", net.name, b));
+                }
+            }
+            nets.entry(net.name.clone())
+                .or_insert_with(|| view(&net.name))
+                .schematic = Some(net.clone());
+        }
+        // The other direction: one board net must not join several schematic nets.
+        let mut pin_net: HashMap<(&str, &str), &str> = HashMap::new();
+        for net in &nl.nets {
+            for n in &net.nodes {
+                pin_net.insert((n.reference.as_str(), n.pin.as_str()), net.name.as_str());
+            }
+        }
+        for (board_net, v) in &nets {
+            if v.board_pads.len() < 2 {
+                continue;
+            }
+            let mut sch: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+            for (r, pad) in &v.board_pads {
+                let Some(part) = parts.get(r) else { continue };
+                if part.schematic.is_none() {
+                    continue;
+                }
+                let name = pin_net
+                    .get(&(r.as_str(), pad.as_str()))
+                    .copied()
+                    .unwrap_or("");
+                sch.entry(name).or_default().push(format!("{r}.{pad}"));
+            }
+            let joined = sch.keys().filter(|k| !k.is_empty()).count();
+            if joined > 1 {
+                let detail: Vec<String> = sch
+                    .iter()
+                    .filter(|(k, _)| !k.is_empty())
+                    .map(|(k, pads)| format!("{} from {k}", pads.join(", ")))
+                    .collect();
+                findings.push(Finding {
+                    severity: Severity::Error,
+                    kind: "nets_joined_on_board",
+                    message: format!(
+                        "Board net {board_net} joins nets that are separate in the schematic: {}.",
+                        detail.join("; ")
+                    ),
+                });
+            }
+        }
+        if !renamed.is_empty() {
+            findings.push(Finding {
+                severity: Severity::Info,
+                kind: "net_renamed",
+                message: format!(
+                    "{} nets have other names on the board, usually because the PCB was not updated from the schematic: {}.",
+                    renamed.len(),
+                    renamed.join("; ")
+                ),
+            });
+        }
+        for issue in &nl.issues {
+            findings.push(Finding {
+                severity: Severity::Info,
+                kind: "schematic",
+                message: issue.clone(),
+            });
+        }
+    } else {
+        findings.push(Finding {
+            severity: Severity::Info,
+            kind: "no_schematic",
+            message: "No schematic was read, so the board was not checked against it.".into(),
+        });
+    }
+
+    findings.sort();
+    Design {
+        netlist,
+        board,
+        parts,
+        nets,
+        findings,
+    }
+}

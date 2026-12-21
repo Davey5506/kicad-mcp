@@ -559,6 +559,7 @@ mod tests {
                 project_name: Some("demo".into()),
                 board_filename: Some("demo.kicad_pcb".into()),
                 board_text: Some("(kicad_pcb live)".into()),
+                ..Default::default()
             },
             work_dir: work.to_path_buf(),
             output_dir: None,

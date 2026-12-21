@@ -35,6 +35,8 @@ class DesignInputs:
     project_name: str | None = None
     board_filename: str | None = None
     board_text: str | None = None
+    # KiCad 11 and newer: (sheet file, text) for every sheet, root first.
+    schematic_texts: list[tuple[str, str]] | None = None
 
     def as_kwargs(self) -> dict[str, Any]:
         return dict(self.__dict__)
@@ -202,7 +204,29 @@ class KiCadLink:
         except Exception:
             # Older KiCad builds lack this call; the core falls back to the saved file.
             inputs.board_text = None
+        inputs.schematic_texts = self._schematic_texts()
         return inputs
+
+    def _schematic_texts(self) -> list[tuple[str, str]] | None:
+        """Each open schematic sheet as text, unsaved edits included. Only KiCad 11
+        and newer answer; older versions raise or return nothing, and the core then
+        reads the saved files."""
+        try:
+            from kipy.proto.common.types import DocumentType
+            from kipy.schematic import Schematic
+
+            kicad = self._connect()
+            docs = kicad.get_open_documents(DocumentType.DOCTYPE_SCHEMATIC)
+            if not docs:
+                return None
+            schematic = Schematic(kicad._client, docs[0])
+            texts: dict[str, str] = {}
+            for sheet in schematic.get_hierarchy():
+                if sheet.filename and sheet.filename not in texts:
+                    texts[sheet.filename] = schematic.for_sheet(sheet).get_as_string()
+            return list(texts.items()) or None
+        except Exception:
+            return None
 
     def _board(self) -> Any:
         try:

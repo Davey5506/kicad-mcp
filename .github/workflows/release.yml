@@ -1,0 +1,66 @@
+name: Release
+
+# Builds one wheel per platform (abi3, so it works on Python 3.10 and newer).
+# Run it by hand to get wheels as artifacts, or push a tag such as v0.2.0 to
+# attach them to a GitHub release. Pull requests that touch packaging build
+# the wheels too, without releasing.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: [".github/workflows/release.yml", "pyproject.toml", "Cargo.toml"]
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  wheels:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist
+          manylinux: auto
+      - name: Install the wheel and run the tests against it
+        shell: bash
+        run: |
+          python -m venv .venv
+          if [ -f .venv/Scripts/activate ]; then . .venv/Scripts/activate; else . .venv/bin/activate; fi
+          pip install dist/*.whl pytest
+          # python/ is not on the path, so this tests the installed wheel.
+          pytest -q -p no:cacheprovider
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.target }}
+          path: dist/*.whl
+
+  release:
+    needs: wheels
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheel-*
+          merge-multiple: true
+          path: dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.whl
+          generate_release_notes: true

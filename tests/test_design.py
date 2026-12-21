@@ -103,3 +103,22 @@ def test_kicad_down_is_an_error():
     server = create_server(DownLink(), preload=False)
     with pytest.raises(ToolError, match="Connection refused.*status"):
         call(server, "design_snapshot")
+
+
+class LiveSchematicLink(FixtureLink):
+    """KiCad 11: sheets arrive over IPC, here with R2 changed to match the board."""
+
+    def design_inputs(self) -> DesignInputs:
+        inputs = super().design_inputs()
+        root = (FIXTURE / "divider.kicad_sch").read_text().replace('"4.7k"', '"10k"')
+        inputs.schematic_texts = [
+            ("divider.kicad_sch", root),
+            ("sub.kicad_sch", (FIXTURE / "sub.kicad_sch").read_text()),
+        ]
+        return inputs
+
+
+def test_live_schematic_sheets_are_used_when_kicad_sends_them():
+    out = call(create_server(LiveSchematicLink(), preload=False), "design_snapshot").structured_content
+    assert out["files"]["schematic_source"] == "live"
+    assert out["checks"]["warnings"] == 0

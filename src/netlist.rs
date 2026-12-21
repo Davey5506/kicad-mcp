@@ -1,7 +1,7 @@
 //! Loads a schematic hierarchy and works out its components and nets.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::bus;
 use crate::schematic::{self, LabelKind, Pt, SheetFile};
@@ -69,16 +69,19 @@ pub struct Project {
 
 /// Reads the root schematic and every sheet below it.
 pub fn load(root: &Path) -> Result<Project, String> {
+    load_with(root, &crate::source::Files)
+}
+
+/// Walks the sheet hierarchy from `root`, getting each sheet's text from `source`.
+pub fn load_with(root: &Path, source: &dyn crate::source::SheetSource) -> Result<Project, String> {
     let dir = root.parent().map(Path::to_path_buf).unwrap_or_default();
     let root_name = root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .ok_or_else(|| format!("{} is not a file", root.display()))?;
     let read = |name: &str| -> Result<SheetFile, String> {
-        let path: PathBuf = dir.join(name);
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| format!("could not read {}: {e}", path.display()))?;
-        schematic::parse_sheet(&text).map_err(|e| format!("{}: {e}", path.display()))
+        let text = source.read(&dir, name)?;
+        schematic::parse_sheet(&text).map_err(|e| format!("{}: {e}", dir.join(name).display()))
     };
     let mut files = HashMap::new();
     files.insert(root_name.clone(), read(&root_name)?);

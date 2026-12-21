@@ -64,6 +64,7 @@ pub fn summary(l: &Loaded) -> Value {
             "schematic": l.schematic_file.as_ref().map(|p| p.display().to_string()),
             "board": l.board_file.as_ref().map(|p| p.display().to_string()),
             "board_source": l.board_source.as_str(),
+            "schematic_source": l.schematic_source.as_str(),
         },
         "schematic": d.netlist.as_ref().map(|n| json!({
             "title": n.title,

@@ -9,10 +9,12 @@ pub mod checks;
 pub mod compat;
 pub mod design;
 pub mod edit;
+pub mod install;
 pub mod netlist;
 pub mod project;
 pub mod schematic;
 pub mod sexpr;
+pub mod source;
 pub mod status;
 pub mod views;
 
@@ -137,19 +139,21 @@ impl PyDesign {
 /// Reads the schematic from disk and the board from `board_text` (sent by
 /// KiCad) or else from disk. Releases the GIL while it works.
 #[pyfunction]
-#[pyo3(signature = (*, project_path = None, project_name = None, board_filename = None, board_text = None))]
+#[pyo3(signature = (*, project_path = None, project_name = None, board_filename = None, board_text = None, schematic_texts = None))]
 fn read_design(
     py: Python<'_>,
     project_path: Option<String>,
     project_name: Option<String>,
     board_filename: Option<String>,
     board_text: Option<String>,
+    schematic_texts: Option<Vec<(String, String)>>,
 ) -> PyDesign {
     let inputs = project::Inputs {
         project_path,
         project_name,
         board_filename,
         board_text,
+        schematic_texts,
     };
     let loaded = py.detach(|| project::load(&inputs));
     PyDesign { loaded }
@@ -158,7 +162,7 @@ fn read_design(
 /// Stages the board and returns the kicad-cli command for a check or export,
 /// as JSON. Raises ValueError when the request cannot run.
 #[pyfunction]
-#[pyo3(signature = (*, kind, work_dir, cli, project_path = None, project_name = None, board_filename = None, board_text = None, output_dir = None, schematic_parity = true))]
+#[pyo3(signature = (*, kind, work_dir, cli, project_path = None, project_name = None, board_filename = None, board_text = None, schematic_texts = None, output_dir = None, schematic_parity = true))]
 #[allow(clippy::too_many_arguments)]
 fn prepare_check(
     py: Python<'_>,
@@ -169,6 +173,7 @@ fn prepare_check(
     project_name: Option<String>,
     board_filename: Option<String>,
     board_text: Option<String>,
+    schematic_texts: Option<Vec<(String, String)>>,
     output_dir: Option<String>,
     schematic_parity: bool,
 ) -> PyResult<String> {
@@ -179,6 +184,7 @@ fn prepare_check(
             project_name,
             board_filename,
             board_text,
+            schematic_texts,
         },
         work_dir: work_dir.into(),
         output_dir,
@@ -211,6 +217,36 @@ fn finish_check(
     .to_string()
 }
 
+/// Where Claude Desktop keeps its config on this machine.
+#[pyfunction]
+#[pyo3(signature = (*, platform, appdata = None, home = None, store_packages = Vec::new()))]
+fn claude_config_path(
+    platform: String,
+    appdata: Option<String>,
+    home: Option<String>,
+    store_packages: Vec<String>,
+) -> PyResult<String> {
+    let m = install::Machine {
+        platform,
+        appdata,
+        home,
+        store_packages,
+    };
+    install::config_path(&m).map_err(pyo3::exceptions::PyValueError::new_err)
+}
+
+/// Adds the server to Claude Desktop config text. Returns (new text, replaced).
+#[pyfunction]
+#[pyo3(signature = (existing, *, name, command, args))]
+fn merge_claude_config(
+    existing: Option<&str>,
+    name: &str,
+    command: &str,
+    args: Vec<String>,
+) -> PyResult<(String, bool)> {
+    install::merge(existing, name, command, &args).map_err(pyo3::exceptions::PyValueError::new_err)
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
@@ -218,6 +254,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(read_design, m)?)?;
     m.add_function(wrap_pyfunction!(prepare_check, m)?)?;
     m.add_function(wrap_pyfunction!(finish_check, m)?)?;
+    m.add_function(wrap_pyfunction!(claude_config_path, m)?)?;
+    m.add_function(wrap_pyfunction!(merge_claude_config, m)?)?;
     m.add_class::<PyDesign>()?;
     Ok(())
 }

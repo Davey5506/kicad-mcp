@@ -23,7 +23,7 @@ jobs:
       - name: Rust checks
         run: |
           cargo fmt --check
-          cargo clippy -- -D warnings
+          cargo clippy --all-targets -- -D warnings
           cargo test
       - name: Build and test Python package
         shell: bash

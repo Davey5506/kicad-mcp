@@ -3,8 +3,16 @@
 //! All decisions and computation live here. The Python layer only moves data
 //! between Claude, KiCad and this module.
 
+pub mod board;
+pub mod bus;
 pub mod compat;
+pub mod design;
+pub mod netlist;
+pub mod project;
+pub mod schematic;
+pub mod sexpr;
 pub mod status;
+pub mod views;
 
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -78,9 +86,69 @@ fn build_status<'py>(
     Ok(out)
 }
 
+/// A design read from the schematic files and the board. Views come back as
+/// JSON text for the Python layer to pass on unchanged.
+#[pyclass(name = "Design", frozen)]
+struct PyDesign {
+    loaded: project::Loaded,
+}
+
+#[pymethods]
+impl PyDesign {
+    fn summary(&self) -> String {
+        views::summary(&self.loaded).to_string()
+    }
+
+    fn component(&self, reference: &str) -> Option<String> {
+        views::component(&self.loaded.design, reference).map(|v| v.to_string())
+    }
+
+    fn net(&self, name: &str) -> Option<String> {
+        views::net(&self.loaded.design, name).map(|v| v.to_string())
+    }
+
+    #[pyo3(signature = (filter = "", limit = 200))]
+    fn list_components(&self, filter: &str, limit: usize) -> String {
+        views::list_components(&self.loaded.design, filter, limit).to_string()
+    }
+
+    #[pyo3(signature = (filter = "", limit = 200))]
+    fn list_nets(&self, filter: &str, limit: usize) -> String {
+        views::list_nets(&self.loaded.design, filter, limit).to_string()
+    }
+
+    #[pyo3(signature = (severity = None))]
+    fn findings(&self, severity: Option<&str>) -> String {
+        views::findings(&self.loaded.design, severity).to_string()
+    }
+}
+
+/// Reads the schematic from disk and the board from `board_text` (sent by
+/// KiCad) or else from disk. Releases the GIL while it works.
+#[pyfunction]
+#[pyo3(signature = (*, project_path = None, project_name = None, board_filename = None, board_text = None))]
+fn read_design(
+    py: Python<'_>,
+    project_path: Option<String>,
+    project_name: Option<String>,
+    board_filename: Option<String>,
+    board_text: Option<String>,
+) -> PyDesign {
+    let inputs = project::Inputs {
+        project_path,
+        project_name,
+        board_filename,
+        board_text,
+    };
+    let loaded = py.detach(|| project::load(&inputs));
+    PyDesign { loaded }
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(build_status, m)?)?;
+    m.add_function(wrap_pyfunction!(read_design, m)?)?;
+    m.add_class::<PyDesign>()?;
     Ok(())
 }

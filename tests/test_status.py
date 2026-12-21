@@ -50,3 +50,14 @@ def test_real_link_without_kicad_reports_error():
     assert facts.error
     out = _core.build_status(**facts.as_kwargs())
     assert not out["connected"]
+
+
+def test_link_loads_kipy_before_any_thread_needs_it():
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; from kicad_mcp.link import KiCadLink; KiCadLink();"
+        "assert 'kipy.proto.common.types' in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)

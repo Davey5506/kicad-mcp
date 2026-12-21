@@ -143,6 +143,11 @@ class KiCadLink:
     """Connection to the KiCad IPC API through kicad-python."""
 
     def __init__(self, socket_path: str | None = None, timeout_ms: int = 2000) -> None:
+        # Load kipy now, on one thread. The server reads the design in the
+        # background while it answers tools, and kipy's circular imports fail
+        # when two threads load it at the same time.
+        import kipy.proto.common.types  # noqa: F401
+
         self._socket_path = socket_path
         self._timeout_ms = timeout_ms
         self._kicad: Any = None

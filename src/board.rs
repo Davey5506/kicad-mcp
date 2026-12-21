@@ -10,10 +10,63 @@ pub struct Pad {
     pub number: String,
     pub net: String,
     pub pin_type: String,
+    /// Position relative to the footprint, before its rotation, in mm.
+    pub local: (f64, f64),
+    /// Position on the board, in mm.
+    pub at: (f64, f64),
+    pub size: (f64, f64),
+    /// Orientation on the board in degrees, footprint rotation included.
+    pub angle: f64,
+    pub layers: Vec<String>,
+}
+
+impl Pad {
+    /// Whether a board point lies on the pad's rectangle, grown by `margin` mm.
+    pub fn contains(&self, p: (f64, f64), margin: f64) -> bool {
+        let (dx, dy) = (p.0 - self.at.0, p.1 - self.at.1);
+        let (s, c) = self.angle.to_radians().sin_cos();
+        let (lx, ly) = (c * dx - s * dy, s * dx + c * dy);
+        lx.abs() <= self.size.0 / 2.0 + margin && ly.abs() <= self.size.1 / 2.0 + margin
+    }
+
+    /// Whether the pad has copper on a layer.
+    pub fn on_layer(&self, layer: &str) -> bool {
+        self.layers.iter().any(|l| {
+            l == layer || l == "*.Cu" || (l == "F&B.Cu" && (layer == "F.Cu" || layer == "B.Cu"))
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Track {
+    pub uuid: String,
+    pub net: String,
+    pub layer: String,
+    pub start: (f64, f64),
+    pub end: (f64, f64),
+    pub width: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Via {
+    pub uuid: String,
+    pub net: String,
+    pub at: (f64, f64),
+    pub size: f64,
+    pub drill: f64,
+}
+
+/// Turns a footprint-local point into a board point. KiCad's Y axis points
+/// down and a positive rotation turns counterclockwise on screen.
+pub fn place(origin: (f64, f64), rotation_deg: f64, local: (f64, f64)) -> (f64, f64) {
+    let (s, c) = rotation_deg.to_radians().sin_cos();
+    let (x, y) = local;
+    (origin.0 + x * c + y * s, origin.1 - x * s + y * c)
 }
 
 #[derive(Debug, Clone)]
 pub struct Footprint {
+    pub uuid: String,
     pub reference: String,
     pub value: String,
     pub footprint: String,
@@ -28,6 +81,34 @@ pub struct Footprint {
     pub exclude_from_bom: bool,
     pub locked: bool,
     pub pads: Vec<Pad>,
+    /// Courtyard extent relative to the footprint, before rotation.
+    pub courtyard: Option<BBox>,
+}
+
+impl Footprint {
+    /// The courtyard's box on the board at a given position and rotation.
+    pub fn courtyard_at(&self, at: (f64, f64), rotation: f64) -> Option<BBox> {
+        let c = self.courtyard?;
+        let mut out = None;
+        for p in [
+            (c.min_x, c.min_y),
+            (c.max_x, c.min_y),
+            (c.min_x, c.max_y),
+            (c.max_x, c.max_y),
+        ] {
+            let (x, y) = place(at, rotation, p);
+            BBox::add(&mut out, x, y);
+        }
+        out
+    }
+
+    pub fn side(&self) -> &'static str {
+        if self.layer == "B.Cu" {
+            "bottom"
+        } else {
+            "top"
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -47,7 +128,7 @@ pub struct BBox {
 }
 
 impl BBox {
-    fn add(this: &mut Option<BBox>, x: f64, y: f64) {
+    pub fn add(this: &mut Option<BBox>, x: f64, y: f64) {
         let b = this.get_or_insert(BBox {
             min_x: x,
             min_y: y,
@@ -65,6 +146,21 @@ impl BBox {
     pub fn height(&self) -> f64 {
         self.max_y - self.min_y
     }
+
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        x >= self.min_x && x <= self.max_x && y >= self.min_y && y <= self.max_y
+    }
+
+    /// Area shared with `other`, zero when they only touch.
+    pub fn overlap(&self, other: &BBox) -> f64 {
+        let w = self.max_x.min(other.max_x) - self.min_x.max(other.min_x);
+        let h = self.max_y.min(other.max_y) - self.min_y.max(other.min_y);
+        if w > 0.0 && h > 0.0 {
+            w * h
+        } else {
+            0.0
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -73,6 +169,8 @@ pub struct Board {
     pub title: String,
     pub copper_layers: Vec<String>,
     pub footprints: Vec<Footprint>,
+    pub tracks: Vec<Track>,
+    pub vias: Vec<Via>,
     pub copper: BTreeMap<String, NetCopper>,
     pub track_count: usize,
     pub via_count: usize,
@@ -118,12 +216,56 @@ fn start_end(node: &Node) -> Option<((f64, f64), (f64, f64))> {
     ))
 }
 
+fn xy(node: Option<&Node>) -> Option<(f64, f64)> {
+    let n = node?;
+    Some((n.arg_f64(0)?, n.arg_f64(1)?))
+}
+
+fn courtyard(node: &Node) -> Option<BBox> {
+    let mut out = None;
+    for g in node
+        .as_list()
+        .iter()
+        .filter(|n| n.head().is_some_and(|h| h.starts_with("fp_")))
+    {
+        if !g.value("layer").is_some_and(|l| l.ends_with(".CrtYd")) {
+            continue;
+        }
+        if g.is("fp_circle") {
+            if let (Some(c), Some(e)) = (xy(g.child("center")), xy(g.child("end"))) {
+                let r = ((e.0 - c.0).powi(2) + (e.1 - c.1).powi(2)).sqrt();
+                BBox::add(&mut out, c.0 - r, c.1 - r);
+                BBox::add(&mut out, c.0 + r, c.1 + r);
+            }
+            continue;
+        }
+        for name in ["start", "mid", "end"] {
+            if let Some((x, y)) = xy(g.child(name)) {
+                BBox::add(&mut out, x, y);
+            }
+        }
+        if let Some(pts) = g.child("pts") {
+            for p in pts.children("xy") {
+                if let (Some(x), Some(y)) = (p.arg_f64(0), p.arg_f64(1)) {
+                    BBox::add(&mut out, x, y);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn footprint(node: &Node, table: &HashMap<String, String>) -> Footprint {
     let (x, y, rotation) = node.at().unwrap_or_default();
     let attr = node.child("attr");
     let has_attr =
         |name: &str| attr.is_some_and(|a| a.as_list().iter().any(|n| n.as_atom() == Some(name)));
     Footprint {
+        uuid: node
+            .value("uuid")
+            .or_else(|| node.value("tstamp"))
+            .unwrap_or("")
+            .to_string(),
         reference: node
             .property("Reference")
             .or_else(|| {
@@ -155,12 +297,31 @@ fn footprint(node: &Node, table: &HashMap<String, String>) -> Footprint {
         locked: node.flag("locked"),
         pads: node
             .children("pad")
-            .map(|p| Pad {
-                number: p.arg(0).unwrap_or("").to_string(),
-                net: net_name(p, table),
-                pin_type: p.value("pintype").unwrap_or("").to_string(),
+            .map(|p| {
+                let local = p.at().map(|(x, y, _)| (x, y)).unwrap_or_default();
+                Pad {
+                    number: p.arg(0).unwrap_or("").to_string(),
+                    net: net_name(p, table),
+                    pin_type: p.value("pintype").unwrap_or("").to_string(),
+                    local,
+                    at: place((x, y), rotation, local),
+                    size: xy(p.child("size")).unwrap_or_default(),
+                    angle: p.at().map(|(_, _, a)| a).unwrap_or(0.0),
+                    layers: p
+                        .child("layers")
+                        .map(|l| {
+                            l.as_list()
+                                .iter()
+                                .skip(1)
+                                .filter_map(Node::as_atom)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                }
             })
             .collect(),
+        courtyard: courtyard(node),
     }
 }
 
@@ -255,6 +416,23 @@ pub fn parse_board(text: &str) -> Result<Board, sexpr::ParseError> {
             Some("segment") | Some("arc") => {
                 b.track_count += 1;
                 let net = net_name(item, &table);
+                if let Some((s, e)) = start_end(item) {
+                    b.tracks.push(Track {
+                        uuid: item
+                            .value("uuid")
+                            .or_else(|| item.value("tstamp"))
+                            .unwrap_or("")
+                            .to_string(),
+                        net: net.clone(),
+                        layer: item.value("layer").unwrap_or("").to_string(),
+                        start: s,
+                        end: e,
+                        width: item
+                            .value("width")
+                            .and_then(|w| w.parse().ok())
+                            .unwrap_or(0.0),
+                    });
+                }
                 let c = b.copper.entry(net).or_default();
                 c.track_count += 1;
                 if let Some(((x1, y1), (x2, y2))) = start_end(item) {
@@ -264,6 +442,23 @@ pub fn parse_board(text: &str) -> Result<Board, sexpr::ParseError> {
             }
             Some("via") => {
                 b.via_count += 1;
+                b.vias.push(Via {
+                    uuid: item
+                        .value("uuid")
+                        .or_else(|| item.value("tstamp"))
+                        .unwrap_or("")
+                        .to_string(),
+                    net: net_name(item, &table),
+                    at: item.at().map(|(x, y, _)| (x, y)).unwrap_or_default(),
+                    size: item
+                        .value("size")
+                        .and_then(|w| w.parse().ok())
+                        .unwrap_or(0.0),
+                    drill: item
+                        .value("drill")
+                        .and_then(|w| w.parse().ok())
+                        .unwrap_or(0.0),
+                });
                 b.copper
                     .entry(net_name(item, &table))
                     .or_default()

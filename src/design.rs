@@ -63,6 +63,10 @@ fn auto_named(net: &str) -> bool {
     net.starts_with("Net-(") || net.starts_with("unconnected-(")
 }
 
+fn footprint_name(id: &str) -> &str {
+    id.rsplit_once(':').map_or(id, |(_, name)| name)
+}
+
 pub fn natural(reference: &str) -> (String, u64, String) {
     let k = crate::netlist::natural_key(reference, "");
     (k.0, k.1, k.2)
@@ -124,8 +128,16 @@ pub fn build(netlist: Option<Netlist>, board: Board) -> Design {
                         });
                     }
                     if !c.footprint.is_empty() && f.footprint != c.footprint {
+                        // Same footprint from a library with another nickname
+                        // (common after a project is moved) is only a note.
+                        let same_name =
+                            footprint_name(&f.footprint) == footprint_name(&c.footprint);
                         findings.push(Finding {
-                            severity: Severity::Warning,
+                            severity: if same_name {
+                                Severity::Info
+                            } else {
+                                Severity::Warning
+                            },
                             kind: "footprint_mismatch",
                             message: format!(
                                 "{} uses footprint {} in the schematic but {} on the board.",

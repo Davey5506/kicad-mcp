@@ -45,6 +45,97 @@ class Link(Protocol):
 
     def design_inputs(self) -> DesignInputs: ...
 
+    def apply_plan(self, ops: list[dict[str, Any]], message: str) -> dict[str, int]: ...
+
+    def refill_zones(self) -> None: ...
+
+    def save_board(self) -> None: ...
+
+    def kicad_cli(self) -> str: ...
+
+
+def _layer(name: str) -> int:
+    from kipy.proto.board.board_types_pb2 import BoardLayer
+
+    return BoardLayer.Value("BL_" + name.replace(".", "_"))
+
+
+def apply_ops(board: Any, ops: list[dict[str, Any]]) -> dict[str, int]:
+    """Carries out a plan from the Rust core on a kipy board, inside a commit
+    the caller opened. Each op already holds KiCad's units and ids."""
+    from kipy.board_types import Net, Track, Via
+    from kipy.geometry import Angle, Vector2
+    from kipy.proto.common.types import KIID
+
+    done = {"moved": 0, "flipped": 0, "tracks": 0, "vias": 0, "deleted": 0, "locked": 0}
+    by_id = {
+        op["uuid"]: op for op in ops if op["op"] in ("move", "lock")
+    }
+    items = {}
+    if by_id:
+        found = board.get_items_by_id([KIID(value=u) for u in by_id])
+        items = {item.id.value: item for item in found}
+        missing = sorted(set(by_id) - set(items))
+        if missing:
+            refs = ", ".join(by_id[u].get("reference", u) for u in missing)
+            raise RuntimeError(f"KiCad no longer has {refs}. Refresh the snapshot and plan again.")
+
+    updated = []
+    for op in ops:
+        kind = op["op"]
+        if kind == "move":
+            fp = items[op["uuid"]]
+            if op.get("flip"):
+                if hasattr(board, "flip_items"):
+                    try:
+                        board.flip_items(fp)
+                    except Exception:
+                        # KiCad before 10.0.6 has no flip call; moving the
+                        # footprint to the other copper layer flips it.
+                        fp.layer = _layer("B.Cu" if fp.layer == _layer("F.Cu") else "F.Cu")
+                else:
+                    fp.layer = _layer("B.Cu" if fp.layer == _layer("F.Cu") else "F.Cu")
+                done["flipped"] += 1
+            fp.position = Vector2.from_xy(op["x_nm"], op["y_nm"])
+            fp.orientation = Angle.from_degrees(op["rotation_deg"])
+            updated.append(fp)
+            done["moved"] += 1
+        elif kind == "lock":
+            item = items[op["uuid"]]
+            item.locked = op["locked"]
+            updated.append(item)
+            done["locked"] += 1
+    if updated:
+        board.update_items(updated)
+
+    new = []
+    for op in ops:
+        if op["op"] == "track":
+            t = Track()
+            t.start = Vector2.from_xy(*op["start"])
+            t.end = Vector2.from_xy(*op["end"])
+            t.width = op["width_nm"]
+            t.layer = _layer(op["layer"])
+            t.net = Net(name=op["net"])
+            new.append(t)
+            done["tracks"] += 1
+        elif op["op"] == "via":
+            v = Via()
+            v.position = Vector2.from_xy(op["x_nm"], op["y_nm"])
+            v.diameter = op["diameter_nm"]
+            v.drill_diameter = op["drill_nm"]
+            v.net = Net(name=op["net"])
+            new.append(v)
+            done["vias"] += 1
+    if new:
+        board.create_items(new)
+
+    for op in ops:
+        if op["op"] == "delete":
+            board.remove_items_by_id([KIID(value=u) for u in op["uuids"]])
+            done["deleted"] += len(op["uuids"])
+    return {k: v for k, v in done.items() if v}
+
 
 class KiCadLink:
     """Connection to the KiCad IPC API through kicad-python."""
@@ -112,3 +203,37 @@ class KiCadLink:
             # Older KiCad builds lack this call; the core falls back to the saved file.
             inputs.board_text = None
         return inputs
+
+    def _board(self) -> Any:
+        try:
+            return self._connect().get_board()
+        except Exception:
+            self._kicad = None
+            raise
+
+    def apply_plan(self, ops: list[dict[str, Any]], message: str) -> dict[str, int]:
+        """Applies the plan as one commit, so one undo in KiCad reverts all of it."""
+        board = self._board()
+        commit = board.begin_commit()
+        try:
+            done = apply_ops(board, ops)
+        except Exception:
+            board.drop_commit(commit)
+            raise
+        board.push_commit(commit, message)
+        return done
+
+    def refill_zones(self) -> None:
+        self._board().refill_zones(block=True, max_poll_seconds=120.0)
+
+    def save_board(self) -> None:
+        self._board().save()
+
+    def kicad_cli(self) -> str:
+        """Path to the kicad-cli that belongs to the running KiCad."""
+        try:
+            return str(self._connect().get_kicad_binary_path("kicad-cli"))
+        except Exception:
+            import shutil
+
+            return shutil.which("kicad-cli") or "kicad-cli"

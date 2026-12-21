@@ -5,8 +5,10 @@
 
 pub mod board;
 pub mod bus;
+pub mod checks;
 pub mod compat;
 pub mod design;
+pub mod edit;
 pub mod netlist;
 pub mod project;
 pub mod schematic;
@@ -117,6 +119,15 @@ impl PyDesign {
         views::list_nets(&self.loaded.design, filter, limit).to_string()
     }
 
+    /// Plans an edit against the board this design was read from. Takes and
+    /// returns JSON; see `edit::plan`.
+    fn plan_edit(&self, request: &str) -> String {
+        match serde_json::from_str::<serde_json::Value>(request) {
+            Ok(r) => edit::plan(&self.loaded.design.board, &r).to_json().to_string(),
+            Err(e) => serde_json::json!({"ok": false, "errors": [format!("Bad request: {e}")], "ops": [], "warnings": []}).to_string(),
+        }
+    }
+
     #[pyo3(signature = (severity = None))]
     fn findings(&self, severity: Option<&str>) -> String {
         views::findings(&self.loaded.design, severity).to_string()
@@ -144,11 +155,69 @@ fn read_design(
     PyDesign { loaded }
 }
 
+/// Stages the board and returns the kicad-cli command for a check or export,
+/// as JSON. Raises ValueError when the request cannot run.
+#[pyfunction]
+#[pyo3(signature = (*, kind, work_dir, cli, project_path = None, project_name = None, board_filename = None, board_text = None, output_dir = None, schematic_parity = true))]
+#[allow(clippy::too_many_arguments)]
+fn prepare_check(
+    py: Python<'_>,
+    kind: String,
+    work_dir: String,
+    cli: String,
+    project_path: Option<String>,
+    project_name: Option<String>,
+    board_filename: Option<String>,
+    board_text: Option<String>,
+    output_dir: Option<String>,
+    schematic_parity: bool,
+) -> PyResult<String> {
+    let req = checks::Request {
+        kind,
+        inputs: project::Inputs {
+            project_path,
+            project_name,
+            board_filename,
+            board_text,
+        },
+        work_dir: work_dir.into(),
+        output_dir,
+        schematic_parity,
+        cli,
+    };
+    py.detach(|| checks::prepare(&req))
+        .map(|p| p.to_json().to_string())
+        .map_err(pyo3::exceptions::PyValueError::new_err)
+}
+
+/// Reads the result of a kicad-cli run started from `prepare_check`.
+#[pyfunction]
+#[pyo3(signature = (prepared, *, exit_code, stdout = String::new(), stderr = String::new(), report_text = None))]
+fn finish_check(
+    prepared: &str,
+    exit_code: i32,
+    stdout: String,
+    stderr: String,
+    report_text: Option<String>,
+) -> String {
+    let v = serde_json::from_str(prepared).unwrap_or_default();
+    checks::finish(
+        &checks::Prepared::from_json(&v),
+        exit_code,
+        &stdout,
+        &stderr,
+        report_text.as_deref(),
+    )
+    .to_string()
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(build_status, m)?)?;
     m.add_function(wrap_pyfunction!(read_design, m)?)?;
+    m.add_function(wrap_pyfunction!(prepare_check, m)?)?;
+    m.add_function(wrap_pyfunction!(finish_check, m)?)?;
     m.add_class::<PyDesign>()?;
     Ok(())
 }

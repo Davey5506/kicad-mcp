@@ -45,7 +45,7 @@ pub struct Loaded {
     pub problems: Vec<String>,
 }
 
-fn project_dir(inputs: &Inputs) -> Option<PathBuf> {
+pub fn project_dir(inputs: &Inputs) -> Option<PathBuf> {
     let p = PathBuf::from(inputs.project_path.as_deref()?);
     if p.extension()
         .is_some_and(|e| e == "kicad_pro" || e == "kicad_pcb" || e == "kicad_sch")

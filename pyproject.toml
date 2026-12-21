@@ -1,0 +1,29 @@
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "kicad-mcp"
+version = "0.1.0"
+description = "MCP server that drives a live KiCad 9/10 instance. Python interface, Rust core."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "kicad-python>=0.9",
+    "mcp>=2.4,<3",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "maturin>=1.16,<2"]
+
+[project.scripts]
+kicad-mcp = "kicad_mcp.__main__:main"
+
+[tool.maturin]
+python-source = "python"
+module-name = "kicad_mcp._core"
+features = ["pyo3/extension-module"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

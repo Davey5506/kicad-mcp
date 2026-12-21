@@ -21,6 +21,7 @@ class Design:
     def list_components(self, filter: str = "", limit: int = 200) -> str: ...
     def list_nets(self, filter: str = "", limit: int = 200) -> str: ...
     def findings(self, severity: str | None = None) -> str: ...
+    def plan_edit(self, request: str) -> str: ...
 
 def read_design(
     *,
@@ -29,3 +30,24 @@ def read_design(
     board_filename: str | None = None,
     board_text: str | None = None,
 ) -> Design: ...
+
+def prepare_check(
+    *,
+    kind: str,
+    work_dir: str,
+    cli: str,
+    project_path: str | None = None,
+    project_name: str | None = None,
+    board_filename: str | None = None,
+    board_text: str | None = None,
+    output_dir: str | None = None,
+    schematic_parity: bool = True,
+) -> str: ...
+def finish_check(
+    prepared: str,
+    *,
+    exit_code: int,
+    stdout: str = "",
+    stderr: str = "",
+    report_text: str | None = None,
+) -> str: ...

@@ -20,8 +20,8 @@ See the [KiCad IPC API docs](https://dev-docs.kicad.org/en/apis-and-binding/ipc-
 | --- | --- | --- |
 | 1 | Scaffold Python shell, Rust core and the `status` tool | done |
 | 2 | Read schematic and board into one design model on startup | done |
-| 3 | Edit the live board, run DRC, ERC and exports | next |
-| 4 | KiCad 11 schematic source, packaging | planned |
+| 3 | Edit the live board, run DRC, ERC and exports | done (not yet tried on a live KiCad) |
+| 4 | KiCad 11 schematic source, packaging | next |
 
 ## Tools
 
@@ -34,6 +34,17 @@ See the [KiCad IPC API docs](https://dev-docs.kicad.org/en/apis-and-binding/ipc-
 | `list_components` | Parts with value, footprint and position, filtered by text. |
 | `list_nets` | Nets with pin counts and copper, filtered by text. |
 | `design_findings` | Every schematic and board mismatch, by severity. |
+| `move_footprints` | Move, rotate or flip parts, by absolute position or by an offset. |
+| `arrange_footprints` | Lay parts out in a grid, row or column. |
+| `add_tracks` | Route a net as straight segments through given points. |
+| `add_via` | Add a through via on a net. |
+| `delete_routing` | Remove a net's tracks (one layer or all) and its vias. |
+| `set_locked` | Lock or unlock parts. |
+| `refill_zones` | Refill every copper zone. |
+| `save_board` | Save the live board to its file. |
+| `run_drc` | KiCad's design rule check on the live board, unsaved edits included, with schematic parity. |
+| `run_erc` | KiCad's electrical rules check on the saved schematic. |
+| `export_fabrication` | Gerbers, drill, placement CSV, BOM and STEP into `fab/` or a chosen folder. |
 
 The server reads the design as soon as it starts and keeps that copy until
 `design_snapshot` is called with `refresh=true`.
@@ -56,6 +67,30 @@ to 1,508 parts: every pad lands on the same net KiCad put it on. Names that
 KiCad makes up for unlabelled nets, such as `Net-(R1-Pad2)`, sometimes differ
 from KiCad's choice, so those nets are compared by their pads, not by name.
 To rerun that check, see `tests/demo_projects.rs`.
+
+## How edits work
+
+1. The server reads the live board again, so the plan starts from what is on
+   screen now.
+2. The Rust core checks the request and turns it into exact operations in
+   KiCad's units. It refuses unknown parts and nets, locked parts, layers the
+   board lacks and track or via points that touch copper of another net. It
+   warns about courtyard overlaps, parts off the board and track ends that meet
+   nothing. With `dry_run=true` the plan comes back without changing anything.
+3. Python applies the operations through the IPC API inside one commit, so one
+   Ctrl+Z in KiCad undoes the whole edit. If KiCad refuses any part, the
+   commit is dropped and nothing changes.
+
+Edits are not saved until `save_board` runs. The track checks look at the
+points you give, not the whole path between them, so run `run_drc` after
+routing. On KiCad 10.0.6 and newer, flips use KiCad's own flip call; on older
+versions the part is moved to the other copper layer.
+
+DRC and exports read the live board: the core writes it, with the project
+settings, custom rules, library tables and schematics, into a temporary folder
+and runs the `kicad-cli` that ships with the running KiCad there. ERC and the
+BOM read the saved schematic. The core reads the JSON reports back into a short
+summary with the first 100 violations.
 
 ## Set up (Windows)
 
@@ -103,6 +138,8 @@ src/                 Rust core and its PyO3 bindings (lib.rs)
   netlist.rs, bus.rs hierarchy, connectivity and net names
   board.rs           .kicad_pcb reader
   design.rs          schematic and board merge and checks
+  edit.rs            plans and checks board edits
+  checks.rs          kicad-cli commands, staging and DRC/ERC report reading
   project.rs         finds the project files and loads everything
   views.rs           JSON the tools return
 python/kicad_mcp/    MCP server (server.py) and the KiCad connection (link.py)

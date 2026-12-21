@@ -12,6 +12,7 @@ license = { text = "MIT" }
 dependencies = [
     "kicad-python>=0.9",
     "mcp>=2.4,<3",
+    "pydantic>=2",
 ]
 
 [project.optional-dependencies]

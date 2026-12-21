@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use kicad_core::{board, design, netlist};
+use kicad_core::{board, design, edit, netlist};
 
 fn pairs(dir: &Path, out: &mut Vec<(PathBuf, PathBuf)>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -96,4 +96,90 @@ fn divider_fixture_reads_cleanly() {
     let kinds: Vec<&str> = d.findings.iter().map(|f| f.kind).collect();
     // The board copy of R2 still says 10k.
     assert_eq!(kinds, ["value_mismatch"]);
+}
+
+/// Track ends land on pad centres, which checks how pads are placed on rotated footprints.
+#[test]
+#[ignore]
+fn demo_track_ends_meet_pads() {
+    let dir = std::env::var("KICAD_DEMO_DIR").expect("set KICAD_DEMO_DIR");
+    let mut found = Vec::new();
+    pairs(Path::new(&dir), &mut found);
+    for (_, pcb) in &found {
+        let b = board::parse_board(&std::fs::read_to_string(pcb).unwrap()).unwrap();
+        let mut pads = std::collections::HashMap::new();
+        let mut rotated = 0;
+        for f in &b.footprints {
+            for p in &f.pads {
+                pads.insert(
+                    (
+                        (p.at.0 * 1000.0).round() as i64,
+                        (p.at.1 * 1000.0).round() as i64,
+                    ),
+                    (p.net.clone(), f.rotation),
+                );
+            }
+        }
+        let (mut hits, mut wrong_net) = (0, 0);
+        for t in &b.tracks {
+            for e in [t.start, t.end] {
+                if let Some((net, rot)) =
+                    pads.get(&((e.0 * 1000.0).round() as i64, (e.1 * 1000.0).round() as i64))
+                {
+                    if *net == t.net {
+                        hits += 1;
+                        if rot % 180.0 != 0.0 {
+                            rotated += 1;
+                        }
+                    } else {
+                        wrong_net += 1;
+                    }
+                }
+            }
+        }
+        println!("{}: {hits} track ends on same-net pads ({rotated} on rotated parts), {wrong_net} on other nets", pcb.display());
+        // Stacked pads of different parts can share a centre, so allow a few.
+        assert!(hits > 10 * wrong_net, "pads look misplaced");
+    }
+}
+
+/// Replays every track of the demo boards through the track planner. Real
+/// routing touches only its own net, so any short it reports is a false alarm.
+#[test]
+#[ignore]
+fn demo_existing_tracks_plan_without_shorts() {
+    let dir = std::env::var("KICAD_DEMO_DIR").expect("set KICAD_DEMO_DIR");
+    let mut found = Vec::new();
+    pairs(Path::new(&dir), &mut found);
+    let (mut total, mut flagged) = (0usize, 0usize);
+    for (_, pcb) in &found {
+        let b = board::parse_board(&std::fs::read_to_string(pcb).unwrap()).unwrap();
+        let mut here = 0;
+        for t in b.tracks.iter().filter(|t| !t.net.is_empty()) {
+            let req = serde_json::json!({
+                "kind": "tracks", "net": t.net, "layer": t.layer, "width_mm": t.width,
+                "points": [[t.start.0, t.start.1], [t.end.0, t.end.1]],
+            });
+            let p = edit::plan(&b, &req);
+            total += 1;
+            if p.errors.iter().any(|e| e.contains("short")) {
+                here += 1;
+                if here <= 3 {
+                    println!("  {}: {:?}", pcb.display(), p.errors);
+                }
+            }
+        }
+        flagged += here;
+        println!(
+            "{}: {} of {} tracks flagged",
+            pcb.display(),
+            here,
+            b.tracks.len()
+        );
+    }
+    println!("total: {flagged} of {total} flagged");
+    assert!(
+        flagged * 200 <= total,
+        "too many false shorts: {flagged} of {total}"
+    );
 }

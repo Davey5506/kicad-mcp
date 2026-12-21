@@ -50,6 +50,22 @@ pub fn config_path(m: &Machine) -> Result<String, String> {
     }
 }
 
+/// The Python that Claude Desktop should start. KiCad runs plugins with
+/// `pythonw.exe`, which has no console streams of its own; the server talks
+/// over them, so use the `python.exe` beside it.
+pub fn server_python(executable: &str) -> String {
+    const WINDOWED: &str = "pythonw.exe";
+    match executable.len().checked_sub(WINDOWED.len()) {
+        Some(at)
+            if executable.is_char_boundary(at)
+                && executable[at..].eq_ignore_ascii_case(WINDOWED) =>
+        {
+            format!("{}python.exe", &executable[..at])
+        }
+        _ => executable.to_string(),
+    }
+}
+
 /// Adds or replaces `mcpServers.<name>` in the config text, keeping every
 /// other setting. Returns the new text and whether an entry was replaced.
 pub fn merge(
@@ -118,6 +134,18 @@ mod tests {
             ..Default::default()
         })
         .is_err());
+    }
+
+    #[test]
+    fn server_uses_console_python() {
+        assert_eq!(
+            server_python(r"C:\env\Scripts\pythonw.exe"),
+            r"C:\env\Scripts\python.exe"
+        );
+        assert_eq!(server_python(r"C:\é\PythonW.EXE"), r"C:\é\python.exe");
+        for same in [r"C:\env\python.exe", "/env/bin/python", "é", ""] {
+            assert_eq!(server_python(same), same);
+        }
     }
 
     #[test]

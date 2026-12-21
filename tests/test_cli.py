@@ -50,3 +50,20 @@ def test_dry_run_writes_nothing(monkeypatch, tmp_path, capsys):
     assert main(["install-claude", "--dry-run"]) == 0
     assert "Would write" in capsys.readouterr().out
     assert not any(tmp_path.rglob("*.json"))
+
+
+def test_dialog_shows_the_result_and_errors(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    from kicad_mcp import __main__ as cli
+
+    _point_config_at(monkeypatch, tmp_path)
+    shown = []
+    monkeypatch.setattr(cli, "_show", shown.append)
+    path = Path(_config(tmp_path))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    assert main(["install-claude", "--dialog"]) == 0
+    path.write_text("{not json")
+    assert main(["install-claude", "--dialog"]) == 1
+    assert "Restart Claude Desktop" in shown[0]
+    assert "not valid JSON" in shown[1]

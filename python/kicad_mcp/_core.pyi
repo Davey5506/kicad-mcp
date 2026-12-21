@@ -29,6 +29,7 @@ def read_design(
     project_name: str | None = None,
     board_filename: str | None = None,
     board_text: str | None = None,
+    schematic_texts: list[tuple[str, str]] | None = None,
 ) -> Design: ...
 
 def prepare_check(
@@ -40,6 +41,7 @@ def prepare_check(
     project_name: str | None = None,
     board_filename: str | None = None,
     board_text: str | None = None,
+    schematic_texts: list[tuple[str, str]] | None = None,
     output_dir: str | None = None,
     schematic_parity: bool = True,
 ) -> str: ...
@@ -51,3 +53,13 @@ def finish_check(
     stderr: str = "",
     report_text: str | None = None,
 ) -> str: ...
+def claude_config_path(
+    *,
+    platform: str,
+    appdata: str | None = None,
+    home: str | None = None,
+    store_packages: list[str] = ...,
+) -> str: ...
+def merge_claude_config(
+    existing: str | None, *, name: str, command: str, args: list[str]
+) -> tuple[str, bool]: ...

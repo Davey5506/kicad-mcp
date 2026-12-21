@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::board::{self, Board};
 use crate::design::{self, Design};
 use crate::netlist;
+use crate::source::{self, SheetSource, SourceKind};
 
 /// Where the board data came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +36,9 @@ pub struct Inputs {
     pub board_filename: Option<String>,
     /// The board in `.kicad_pcb` format, from KiCad over IPC.
     pub board_text: Option<String>,
+    /// KiCad 11 and newer: each schematic sheet's text, keyed by its file name
+    /// relative to the project folder. The root sheet comes first.
+    pub schematic_texts: Option<Vec<(String, String)>>,
 }
 
 pub struct Loaded {
@@ -42,6 +46,7 @@ pub struct Loaded {
     pub schematic_file: Option<PathBuf>,
     pub board_file: Option<PathBuf>,
     pub board_source: BoardSource,
+    pub schematic_source: SourceKind,
     pub problems: Vec<String>,
 }
 
@@ -98,15 +103,49 @@ pub fn locate(inputs: &Inputs, ext: &str) -> Option<PathBuf> {
 pub fn load(inputs: &Inputs) -> Loaded {
     let mut problems = Vec::new();
 
-    let schematic_file = locate(inputs, "kicad_sch");
+    let mut live = inputs.schematic_texts.as_ref().filter(|t| !t.is_empty());
+    // Schematic IPC is new in KiCad 11. If every sheet came back with the same
+    // text, KiCad sent the whole document for each, so trust the files.
+    if let Some(t) = live {
+        if t.len() > 1 && t.iter().all(|(_, text)| *text == t[0].1) {
+            problems.push(
+                "KiCad sent the same text for every schematic sheet, so the saved files were read instead.".to_string(),
+            );
+            live = None;
+        }
+    }
+    // KiCad names the root sheet first; it may not be saved to disk yet.
+    let schematic_file = locate(inputs, "kicad_sch").or_else(|| {
+        let (root, _) = live?.first()?;
+        Some(project_dir(inputs)?.join(source::normalize(root)))
+    });
+    let live_source = live.map(|t| source::Live::new(t.iter().cloned().collect()));
+    let mut schematic_source = SourceKind::Files;
     let netlist = match &schematic_file {
-        Some(path) => match netlist::load(path) {
-            Ok(project) => Some(netlist::build(&project)),
-            Err(e) => {
-                problems.push(format!("Could not read the schematic: {e}"));
-                None
+        Some(path) => {
+            let src: &dyn SheetSource = match &live_source {
+                Some(l) => l,
+                None => &source::Files,
+            };
+            let loaded = netlist::load_with(path, src);
+            schematic_source = src.used();
+            if let Some(l) = &live_source {
+                let from_files = l.sheets_from_files();
+                if !from_files.is_empty() {
+                    problems.push(format!(
+                        "KiCad did not send {}, so the saved file was read instead.",
+                        from_files.join(", ")
+                    ));
+                }
             }
-        },
+            match loaded {
+                Ok(project) => Some(netlist::build(&project)),
+                Err(e) => {
+                    problems.push(format!("Could not read the schematic: {e}"));
+                    None
+                }
+            }
+        }
         None => {
             problems
                 .push("Could not find the project's root schematic next to the board.".to_string());
@@ -155,6 +194,7 @@ pub fn load(inputs: &Inputs) -> Loaded {
         schematic_file,
         board_file,
         board_source,
+        schematic_source,
         problems,
     }
 }

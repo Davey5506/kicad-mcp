@@ -20,8 +20,11 @@ See the [KiCad IPC API docs](https://dev-docs.kicad.org/en/apis-and-binding/ipc-
 | --- | --- | --- |
 | 1 | Scaffold Python shell, Rust core and the `status` tool | done |
 | 2 | Read schematic and board into one design model on startup | done |
-| 3 | Edit the live board, run DRC, ERC and exports | done (not yet tried on a live KiCad) |
-| 4 | KiCad 11 schematic source, packaging | next |
+| 3 | Edit the live board, run DRC, ERC and exports | done |
+| 4 | KiCad 11 schematic source, packaging | done |
+
+Nothing has been tried against a live KiCad yet: the tests use a fake KiCad
+connection and KiCad's own demo projects.
 
 ## Tools
 
@@ -58,6 +61,11 @@ The server reads the design as soon as it starts and keeps that copy until
   hierarchy and works out the nets itself: wires, junctions, local, global and
   hierarchical labels, power symbols, hidden power pins, multi-unit parts,
   buses, bus groups and bus aliases.
+* **KiCad 11**: when KiCad answers schematic requests over IPC, each sheet
+  is fetched as text, so unsaved schematic edits are included. Sheets KiCad
+  does not send are read from disk, and the snapshot's `schematic_source`
+  says which was used (`live`, `files` or `live and files`). Schematic IPC is
+  still experimental in KiCad 11, so anything odd falls back to the files.
 * **Checks**: parts are matched to footprints by their link path, then by
   reference. Nets are compared pad by pad in both directions, so a board net
   that splits a schematic net, or joins two of them, is reported as an error.
@@ -94,9 +102,18 @@ summary with the first 100 violations.
 
 ## Set up (Windows)
 
-1. Install [Rust](https://rustup.rs/), Python 3.10 or newer and KiCad 9 or 10.
+1. Install Python 3.10 or newer and KiCad 9 or 10.
 2. In KiCad, open **Preferences > Plugins** and turn on the KiCad API. Open your project and its board in the PCB editor.
-3. Build and install:
+3. Install the server. Either take a wheel from the
+   [Release workflow](https://github.com/Davey5506/kicad-mcp/actions/workflows/release.yml)
+   (no Rust needed):
+
+   ```powershell
+   py -m venv $HOME\kicad-mcp
+   & $HOME\kicad-mcp\Scripts\pip install kicad_mcp-0.1.0-cp310-abi3-win_amd64.whl
+   ```
+
+   or build from source with [Rust](https://rustup.rs/) installed:
 
    ```powershell
    git clone https://github.com/Davey5506/kicad-mcp
@@ -107,19 +124,31 @@ summary with the first 100 violations.
    maturin develop --release
    ```
 
-4. Add the server to Claude Desktop in `%APPDATA%\Claude\claude_desktop_config.json`:
+4. Add it to Claude Desktop from the same environment (activate it first,
+   or give the full path, such as `$HOME\kicad-mcp\Scripts\kicad-mcp.exe`):
+
+   ```powershell
+   kicad-mcp install-claude
+   ```
+
+   This adds a `kicad` entry to `claude_desktop_config.json` (in
+   `%APPDATA%\Claude`, or the Microsoft Store app's own folder), keeps your
+   other settings and saves the old file as `.bak`. Use `--dry-run` to see
+   the result first. The entry it writes looks like this:
 
    ```json
    {
      "mcpServers": {
        "kicad": {
-         "command": "C:\\path\\to\\kicad-mcp\\.venv\\Scripts\\kicad-mcp.exe"
+         "command": "C:\\Users\\you\\kicad-mcp\\Scripts\\python.exe",
+         "args": ["-m", "kicad_mcp"]
        }
      }
    }
    ```
 
-5. Restart Claude Desktop and ask Claude for the KiCad status.
+5. Restart Claude Desktop and ask Claude for the KiCad status. `kicad-mcp status`
+   prints the same report in a terminal.
 
 ## Develop
 
@@ -142,6 +171,8 @@ src/                 Rust core and its PyO3 bindings (lib.rs)
   checks.rs          kicad-cli commands, staging and DRC/ERC report reading
   project.rs         finds the project files and loads everything
   views.rs           JSON the tools return
-python/kicad_mcp/    MCP server (server.py) and the KiCad connection (link.py)
+  source.rs          schematic text from files or from KiCad 11 over IPC
+  install.rs         Claude Desktop config location and merge
+python/kicad_mcp/    MCP server (server.py), KiCad connection (link.py), CLI (__main__.py)
 tests/               Python tests (fake KiCad link), Rust fixture and demo checks
 ```

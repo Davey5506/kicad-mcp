@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use kicad_core::{board, design, edit, netlist};
+use kicad_core::{board, design, edit, netlist, project};
 
 fn pairs(dir: &Path, out: &mut Vec<(PathBuf, PathBuf)>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -182,4 +182,36 @@ fn demo_existing_tracks_plan_without_shorts() {
         flagged * 200 <= total,
         "too many false shorts: {flagged} of {total}"
     );
+}
+
+/// KiCad 11 sends sheets over IPC. A live edit (R2 changed back to 10k, not
+/// yet saved) must win over the file, and a sheet KiCad did not send is read
+/// from disk with a note.
+#[test]
+fn live_schematic_text_wins_over_files() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/divider");
+    let root = std::fs::read_to_string(dir.join("divider.kicad_sch"))
+        .unwrap()
+        .replace("\"4.7k\"", "\"10k\"");
+    let board = std::fs::read_to_string(dir.join("divider.kicad_pcb")).unwrap();
+    let inputs = |texts: Vec<(String, String)>| project::Inputs {
+        project_path: Some(dir.display().to_string()),
+        project_name: Some("divider".into()),
+        board_filename: Some("divider.kicad_pcb".into()),
+        board_text: Some(board.clone()),
+        schematic_texts: Some(texts),
+    };
+    let sub = std::fs::read_to_string(dir.join("sub.kicad_sch")).unwrap();
+    let all = project::load(&inputs(vec![
+        ("divider.kicad_sch".into(), root.clone()),
+        ("sub.kicad_sch".into(), sub),
+    ]));
+    assert_eq!(all.schematic_source.as_str(), "live");
+    assert!(all.design.findings.is_empty(), "{:?}", all.design.findings);
+    assert!(all.problems.is_empty(), "{:?}", all.problems);
+
+    let partial = project::load(&inputs(vec![("divider.kicad_sch".into(), root)]));
+    assert_eq!(partial.schematic_source.as_str(), "live and files");
+    assert!(partial.problems.iter().any(|p| p.contains("sub.kicad_sch")));
+    assert_eq!(partial.design.parts.len(), 3);
 }

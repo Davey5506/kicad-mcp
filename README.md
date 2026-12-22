@@ -162,7 +162,9 @@ nothing to run in a terminal.
 4. Open a board in the PCB editor. KiCad now sets up the plugin's Python
    environment in the background. This needs the internet, because the
    dependencies come from PyPI.
-5. Press **Connect Claude to KiCad** in the toolbar when it appears.
+5. Press **Connect Claude to KiCad** in the toolbar when it appears, or pick it
+   from **Tools > External Plugins**. The menu entry shows up after KiCad
+   restarts.
 6. Restart Claude Desktop and ask Claude for the KiCad status.
 
 Claude Desktop starts the server itself, from the plugin's environment, so the

@@ -129,8 +129,8 @@ pub struct Request {
     pub cli: String,
     /// The schematic sheet to draw, for `svg`.
     pub sheet: Option<String>,
-    /// Refill the copper zones before a rule check. Needs KiCad 10.
-    pub refill_zones: bool,
+    /// Refill the copper zones before a rule check, if this KiCad version can (10 and newer).
+    pub refill_zones_for: Option<(u32, u32, u32)>,
 }
 
 /// Works out the kicad-cli command for a request, staging the board first.
@@ -202,7 +202,7 @@ pub fn prepare(req: &Request) -> Result<Prepared, String> {
             if req.schematic_parity {
                 argv.push("--schematic-parity".into());
             }
-            if req.refill_zones {
+            if req.refill_zones_for.is_some_and(|v| v.0 >= 10) {
                 argv.push("--refill-zones".into());
             }
             argv.extend(["--output".into(), s(&r), s(&b)]);
@@ -608,7 +608,7 @@ mod tests {
             schematic_parity: true,
             cli: "kicad-cli".into(),
             sheet: None,
-            refill_zones: false,
+            refill_zones_for: None,
         }
     }
 
@@ -626,6 +626,21 @@ mod tests {
         assert!(work.join("sheets/sub.kicad_sch").is_file());
         assert!(work.join("demo.kicad_dru").is_file() && work.join("fp-lib-table").is_file());
         assert!(!work.join("proj-backups").exists() && !work.join("notes.txt").exists());
+    }
+
+    #[test]
+    fn zones_are_refilled_from_kicad_10_on() {
+        let (proj, work) = project("refill");
+        for (version, refill) in [
+            (None, false),
+            (Some((9, 0, 5)), false),
+            (Some((10, 0, 0)), true),
+        ] {
+            let mut r = request("drc", &proj, &work);
+            r.refill_zones_for = version;
+            let argv = prepare(&r).unwrap().argv;
+            assert_eq!(argv.contains(&"--refill-zones".to_string()), refill);
+        }
     }
 
     #[test]

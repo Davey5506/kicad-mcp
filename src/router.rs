@@ -4,6 +4,7 @@
 //! live board and plans the edit that brings the new copper over.
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -192,12 +193,12 @@ fn via_key(v: &Via) -> Key {
 }
 
 /// Splits items into (only in `before`, only in `after`), counting repeats.
-fn difference<'a, T>(
+fn difference<'a, T, K: Eq + Hash>(
     before: &'a [T],
     after: &'a [T],
-    key: impl Fn(&T) -> Key,
+    key: impl Fn(&T) -> K,
 ) -> (Vec<&'a T>, Vec<&'a T>) {
-    let mut left: HashMap<Key, Vec<&T>> = HashMap::new();
+    let mut left: HashMap<K, Vec<&T>> = HashMap::new();
     for t in before {
         left.entry(key(t)).or_default().push(t);
     }
@@ -219,18 +220,21 @@ fn length(z: &Node, name: &str) -> Option<i64> {
     z.child(name)?.arg_f64(0).map(nm)
 }
 
-/// The board's copper zones as edits that would draw them.
-fn zones(text: &str) -> Result<Vec<Value>, String> {
+/// A zone's id and the edit that would draw it.
+type Zone = (String, Value);
+
+/// The board's zones and rule areas. Teardrops are left out: KiCad makes them itself.
+fn zones(text: &str) -> Result<Vec<Zone>, String> {
     let root = sexpr::parse(text).map_err(|e| e.message)?;
     let table: HashMap<&str, &str> = root
         .children("net")
         .filter_map(|n| Some((n.arg(0)?, n.arg(1)?)))
         .collect();
     let mut out = Vec::new();
-    for z in root
-        .children("zone")
-        .filter(|z| z.child("keepout").is_none())
-    {
+    for z in root.children("zone").filter(|z| {
+        z.child("attr")
+            .is_none_or(|a| a.child("teardrop").is_none())
+    }) {
         let net = z
             .value("net_name")
             .or_else(|| z.value("net").map(|n| table.get(n).copied().unwrap_or(n)))
@@ -255,21 +259,44 @@ fn zones(text: &str) -> Result<Vec<Value>, String> {
             .filter_map(|p| Some([nm(p.arg_f64(0)?), nm(p.arg_f64(1)?)]))
             .collect();
         let fill = z.child("fill");
-        out.push(json!({
+        let connection = match z.value("connect_pads") {
+            Some("yes") => "ZCS_FULL",
+            Some("no") => "ZCS_NONE",
+            Some("thru_hole_only") => "ZCS_PTH_THERMAL",
+            _ => "ZCS_THERMAL",
+        };
+        // KiCad's names for what a rule area can forbid, in the file and over IPC.
+        let keepout = z.child("keepout").map(|k| {
+            [
+                ("copperpour", "keepout_copper"),
+                ("tracks", "keepout_tracks"),
+                ("vias", "keepout_vias"),
+                ("pads", "keepout_pads"),
+                ("footprints", "keepout_footprints"),
+            ]
+            .into_iter()
+            .filter(|(file, _)| k.value(file) == Some("not_allowed"))
+            .map(|(_, ipc)| ipc)
+            .collect::<Vec<_>>()
+        });
+        let edit = json!({
             "op": "zone", "net": net, "layers": layers, "points": points,
             "priority": z.value("priority").and_then(|p| p.parse::<i64>().ok()).unwrap_or(0),
             "clearance_nm": z.child("connect_pads").and_then(|c| length(c, "clearance")),
             "min_thickness_nm": length(z, "min_thickness"),
             "thermal_gap_nm": fill.and_then(|f| length(f, "thermal_gap")),
             "thermal_width_nm": fill.and_then(|f| length(f, "thermal_bridge_width")),
-        }));
+            "connection": connection, "keepout": keepout, "name": z.value("name").unwrap_or(""),
+        });
+        let id = z.value("uuid").or_else(|| z.value("tstamp"));
+        out.push((id.unwrap_or("").to_string(), edit));
     }
     Ok(out)
 }
 
-/// Whether a zone is on the board already: same net and layers.
-fn same_zone(a: &Value, b: &Value) -> bool {
-    a["net"] == b["net"] && a["layers"] == b["layers"]
+/// Zones are the same when the same edit would draw them.
+fn zone_key(z: &Zone) -> String {
+    z.1.to_string()
 }
 
 /// What must stay the same between starting the router and applying its result.
@@ -318,6 +345,11 @@ pub fn plan(started: &str, live: &str, routed: &str) -> Result<Plan, String> {
     if !(a.is_empty() && b.is_empty() && c.is_empty() && d.is_empty()) {
         plan.errors.push(edited("tracks or vias changed".into()));
     }
+    let (started_zones, live_zones, routed_zones) = (zones(started)?, zones(live)?, zones(routed)?);
+    let (a, b) = difference(&started_zones, &live_zones, zone_key);
+    if !(a.is_empty() && b.is_empty()) {
+        plan.errors.push(edited("zones changed".into()));
+    }
     if let Some(what) = moved(&live_board, &routed_board) {
         plan.errors
             .push(format!("The router altered more than the copper: {what}."));
@@ -325,14 +357,17 @@ pub fn plan(started: &str, live: &str, routed: &str) -> Result<Plan, String> {
 
     let (old_tracks, new_tracks) = difference(&live_board.tracks, &routed_board.tracks, track_key);
     let (old_vias, new_vias) = difference(&live_board.vias, &routed_board.vias, via_key);
+    let (old_zones, new_zones) = difference(&live_zones, &routed_zones, zone_key);
     let gone: Vec<&str> = old_tracks
         .iter()
         .map(|t| t.uuid.as_str())
         .chain(old_vias.iter().map(|v| v.uuid.as_str()))
+        .chain(old_zones.iter().map(|z| z.0.as_str()))
         .collect();
     if gone.iter().any(|u| u.is_empty()) {
-        plan.errors
-            .push("Some tracks have no id in the board data, so they cannot be replaced.".into());
+        plan.errors.push(
+            "Some tracks or zones have no id in the board data, so they cannot be replaced.".into(),
+        );
     }
     if !gone.is_empty() {
         plan.ops.push(json!({ "op": "delete", "uuids": gone }));
@@ -349,16 +384,11 @@ pub fn plan(started: &str, live: &str, routed: &str) -> Result<Plan, String> {
             "diameter_nm": nm(v.size), "drill_nm": nm(v.drill),
         }));
     }
-    let present = zones(live)?;
-    let new_zones: Vec<Value> = zones(routed)?
-        .into_iter()
-        .filter(|z| !present.iter().any(|p| same_zone(p, z)))
-        .collect();
-    let zone_count = new_zones.len();
-    plan.ops.extend(new_zones);
+    plan.ops.extend(new_zones.iter().map(|z| z.1.clone()));
     plan.summary = format!(
-        "Autoroute: add {} track segments, {} vias and {zone_count} copper areas, remove {} old tracks and vias",
-        new_tracks.len(), new_vias.len(), gone.len()
+        "Autoroute: add {} track segments, {} vias and {} zones, remove {} old tracks and vias and {} old zones",
+        new_tracks.len(), new_vias.len(), new_zones.len(),
+        old_tracks.len() + old_vias.len(), old_zones.len()
     );
     Ok(plan)
 }
@@ -431,6 +461,46 @@ mod tests {
         assert_eq!(p.ops[2]["op"], "zone");
         assert_eq!(p.ops[2]["clearance_nm"], 200_000);
         assert_eq!(p.ops[2]["points"][1], json!([9_000_000, 1_000_000]));
+    }
+
+    fn pour(id: &str, width: u32, pads: &str) -> String {
+        format!(
+            r#"(zone (net "GND") (layer "B.Cu") (uuid "{id}") (connect_pads {pads} (clearance 0.2))
+              (polygon (pts (xy 0 0) (xy {width} 0) (xy {width} 9))))"#
+        )
+    }
+
+    #[test]
+    fn a_redrawn_pour_replaces_the_old_one() {
+        let live = board(&pour("old", 5, ""));
+        let p = plan(&live, &live, &board(&pour("new", 30, "yes"))).unwrap();
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        assert_eq!(p.ops[0], json!({"op": "delete", "uuids": ["old"]}));
+        assert_eq!(p.ops[1]["points"][1], json!([30_000_000, 0]));
+        assert_eq!(p.ops[1]["connection"], "ZCS_FULL");
+        // The same pour under a new id is left alone.
+        let same = plan(&live, &live, &board(&pour("new", 5, ""))).unwrap();
+        assert!(same.ops.is_empty(), "{:?}", same.ops);
+    }
+
+    #[test]
+    fn a_zone_drawn_while_routing_is_not_deleted() {
+        let p = plan(&board(""), &board(&pour("mine", 5, "")), &board("")).unwrap();
+        assert!(p.errors[0].contains("zones changed"));
+    }
+
+    #[test]
+    fn keepouts_come_over_and_teardrops_do_not() {
+        let area = r#"(polygon (pts (xy 1 1) (xy 2 1) (xy 2 2)))"#;
+        let routed = board(&format!(
+            r#"(zone (layers "F.Cu" "B.Cu") (uuid "k") (name "slot")
+                 (keepout (tracks allowed) (vias allowed) (pads allowed) (copperpour not_allowed) (footprints allowed)) {area})
+               (zone (net "A") (layer "F.Cu") (uuid "d") (attr (teardrop (type padvia))) {area})"#
+        ));
+        let p = plan(&board(""), &board(""), &routed).unwrap();
+        assert_eq!(p.ops.len(), 1, "{:?}", p.ops);
+        assert_eq!(p.ops[0]["keepout"], json!(["keepout_copper"]));
+        assert_eq!(p.ops[0]["name"], "slot");
     }
 
     #[test]

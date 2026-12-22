@@ -9,11 +9,12 @@ import zipfile
 from pathlib import Path
 
 import pytest
+from kipy.proto.board.board_types_pb2 import ZoneConnectionStyle
 from mcp.server.mcpserver.exceptions import ToolError
 
 from kicad_mcp import _core, autoroute
 from kicad_mcp import server as server_module
-from kicad_mcp.link import apply_ops
+from kicad_mcp.link import _zone, apply_ops
 from kicad_mcp.server import create_server
 from test_edit import EditLink, FakeBoard, call
 
@@ -49,6 +50,7 @@ def fake_drc(monkeypatch, errors_after=0):
 
     def run(argv, **kwargs):
         assert "--refill-zones" in argv
+        assert kwargs["stdin"] == subprocess.DEVNULL
         routed = '"new"' in Path(argv[-1]).read_text()
         bad = {"type": "clearance", "severity": "error", "description": "Clearance", "items": []}
         report = {
@@ -139,9 +141,16 @@ def test_zone_uses_kipy_types():
     op = {
         "op": "zone", "net": "GND", "layers": ["B.Cu"], "points": [[0, 0], [9, 0], [9, 9]], "priority": 0,
         "clearance_nm": 200_000, "min_thickness_nm": 250_000, "thermal_gap_nm": 300_000, "thermal_width_nm": 400_000,
+        "connection": "ZCS_FULL", "keepout": None, "name": "",
     }
     assert apply_ops(board, [op]) == {"zones": 1}
     assert board.calls == [("create", ["Zone"])]
+    copper = _zone(op).proto
+    assert copper.copper_settings.connection.zone_connection == ZoneConnectionStyle.ZCS_FULL
+    area = _zone({**op, "keepout": ["keepout_copper"], "name": "slot"})
+    assert area.is_rule_area() and area.name == "slot" and len(area.outline.outline) == 3
+    assert area.proto.WhichOneof("settings") == "rule_area_settings"
+    assert area.proto.rule_area_settings.keepout_copper and not area.proto.rule_area_settings.keepout_tracks
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows opens a terminal per program")

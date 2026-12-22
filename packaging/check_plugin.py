@@ -7,12 +7,14 @@ same folders, same pip options. Does not need KiCad.
 """
 
 import asyncio
+import importlib
 import json
 import os
 import runpy
 import subprocess
 import sys
 import tempfile
+import types
 import zipfile
 from pathlib import Path
 
@@ -28,7 +30,9 @@ def install(archive: Path, root: Path) -> None:
                 target.write_bytes(z.read(name))
 
     manifest = json.loads((plugin / "plugin.json").read_text(encoding="utf-8"))
-    env_dir = root / "python-environments" / manifest["identifier"]
+    home = root / "home"
+    cache = home / {"win32": "", "darwin": "Library/Caches"}.get(sys.platform, ".cache")
+    env_dir = cache / "kicad" / "10.0" / "python-environments" / manifest["identifier"]
     subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", env_dir], check=True)
     windows = sys.platform == "win32"
     python = env_dir / ("Scripts/pythonw.exe" if windows else "bin/python")
@@ -40,10 +44,12 @@ def install(archive: Path, root: Path) -> None:
     )
 
     # Press the button, with Claude Desktop's config inside the test folder.
-    home = root / "home"
     env = os.environ | {k: str(home) for k in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA")}
+    env.pop("XDG_CACHE_HOME", None)
     entrypoint = plugin / manifest["actions"][0]["entrypoint"]
     subprocess.run([python, __file__, "--press", entrypoint], check=True, env=env, cwd=plugin)
+    menu = [sys.executable, __file__, "--menu", plugin, python, entrypoint]
+    subprocess.run(menu, check=True, env=env)
     config = json.loads(next(home.rglob("claude_desktop_config.json")).read_text(encoding="utf-8"))
     server = config["mcpServers"]["kicad"]
     print("Claude Desktop entry:", server)
@@ -58,6 +64,33 @@ def press(entrypoint: str) -> None:
         runpy.run_path(entrypoint, run_name="__main__")
     except SystemExit as done:
         raise SystemExit(done.code) from None
+
+
+def menu(plugin: str, python: str, entrypoint: str) -> None:
+    """Loads the Tools menu entry as KiCad does and checks that it runs the button's command."""
+
+    class ActionPlugin:
+        def __init__(self):
+            self.defaults()
+
+        def register(self):
+            registered.append(self)
+
+    def place(path: str) -> Path:
+        # Resolves the folder only: the environment's Python can be a link to the system's.
+        return Path(path).parent.resolve() / Path(path).name
+
+    registered, started = [], []
+    sys.modules["pcbnew"] = types.SimpleNamespace(
+        ActionPlugin=ActionPlugin, GetMajorMinorVersion=lambda: "10.0"
+    )
+    subprocess.Popen = lambda command, **_: started.append([place(c) for c in command])
+    sys.path.append(str(Path(plugin).parent))
+    importlib.import_module(Path(plugin).name)
+    registered[0].Run()
+    expected = [place(python), place(entrypoint)]
+    assert started == [expected], (started, expected)
+    print("The Tools menu entry runs the same command as the button.")
 
 
 async def talk(server: dict) -> None:
@@ -77,6 +110,8 @@ async def talk(server: dict) -> None:
 if __name__ == "__main__":
     if sys.argv[1] == "--press":
         press(sys.argv[2])
+    elif sys.argv[1] == "--menu":
+        menu(*sys.argv[2:])
     elif sys.argv[1] == "--talk":
         asyncio.run(asyncio.wait_for(talk(json.loads(sys.argv[2])), 60))
     else:

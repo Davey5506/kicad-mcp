@@ -10,6 +10,7 @@ Python only moves data between Claude, KiCad and Rust. Any decision or computati
 
 * KiCad 9 and 10: the IPC API reaches the PCB editor only. The schematic is read from and drawn in the `.kicad_sch` files.
 * KiCad 11 adds schematic IPC; treat it as unstable until 11.0 ships.
+* KiCad 9 and 10 list only old-style `pcbnew.ActionPlugin` plugins under Tools > External Plugins, so `packaging/kicad/plugins/__init__.py` adds one that runs the `plugin.json` action. KiCad 11 lists `plugin.json` actions itself.
 * The MCP SDK is v2: use `mcp.server.mcpserver.MCPServer`, not `FastMCP`.
 
 ## Checks before a PR

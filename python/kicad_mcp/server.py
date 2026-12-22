@@ -18,7 +18,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
-from kicad_mcp import _core
+from kicad_mcp import _core, autoroute as router
 from kicad_mcp.link import DesignInputs, KiCadLink, Link
 
 INSTRUCTIONS = """\
@@ -41,6 +41,12 @@ After edits, `run_drc` checks the board with KiCad's own rules. `run_erc` checks
 the schematic and `export_fabrication` writes Gerbers, drill, placement, BOM and
 STEP files.
 
+`autoroute` routes the whole board with KiCadRoutingTools on a copy. It takes
+minutes: call `autoroute_status` until it is done, tell the user what KiCad's
+rule check says about the result, then `apply_autoroute` puts it on the live
+board. Place the parts and draw the outline first. It follows the rules in the
+saved project, so have the user save after changing design rules.
+
 Schematics are made and changed in their files, so KiCad need not be running.
 To draw one: `create_schematic` for a new project, `search_symbols` and
 `get_symbol` to pick parts and learn their pins, then one `edit_schematic` call
@@ -56,6 +62,7 @@ user what you assumed.
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 EDIT = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
+DOWNLOAD = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True)
 DELETE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 WRITE_FILES = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 
@@ -161,6 +168,7 @@ class DesignCache:
 def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
     link = link or KiCadLink()
     cache = DesignCache(link)
+    jobs: list[router.Job] = []  # the autorouter run, if there is one
 
     @asynccontextmanager
     async def lifespan(_server: MCPServer) -> AsyncIterator[None]:
@@ -174,6 +182,8 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
         finally:
             if task is not None:
                 task.cancel()
+            if jobs:
+                jobs.pop().close()
 
     server = MCPServer(
         name="kicad", instructions=INSTRUCTIONS, version=_core.__version__, lifespan=lifespan
@@ -232,7 +242,9 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
     def edit(request: dict[str, Any], dry_run: bool) -> dict[str, Any]:
         # Plan against a fresh copy: the user may have changed the board.
         design = cache.load()
-        plan = json.loads(design.plan_edit(json.dumps(request)))
+        return commit(json.loads(design.plan_edit(json.dumps(request))), dry_run)
+
+    def commit(plan: dict[str, Any], dry_run: bool) -> dict[str, Any]:
         if plan["errors"]:
             raise ToolError("Nothing was changed. " + " ".join(plan["errors"]))
         if not plan["ops"]:
@@ -350,10 +362,15 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
         return {"summary": "Board saved."}
 
     def run_cli(
-        kind: str, project: str | None = None, on_done: Any = None, **options: Any
+        kind: str,
+        project: str | None = None,
+        on_done: Any = None,
+        inputs: DesignInputs | None = None,
+        **options: Any,
     ) -> dict[str, Any]:
         try:
-            inputs = DesignInputs(project_path=project) if project else link.design_inputs()
+            if inputs is None:
+                inputs = DesignInputs(project_path=project) if project else link.design_inputs()
             cli = link.kicad_cli()
         except Exception as exc:
             raise ToolError(f"Could not reach KiCad: {exc}. Call `status` for help.") from exc
@@ -400,6 +417,97 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
         """Run KiCad's design rule check on the live board, unsaved edits included, with the
         project's rules. schematic_parity: also compare the board with the schematic."""
         return await asyncio.to_thread(run_cli, "drc", schematic_parity=schematic_parity)
+
+    def check_copy(inputs: DesignInputs) -> dict[str, Any]:
+        version = link.collect().kicad_version
+        refill = version is not None and version[0] >= 10
+        return run_cli("drc", inputs=inputs, schematic_parity=False, refill_zones=refill)
+
+    def current_job() -> router.Job:
+        if not jobs:
+            raise ToolError("No autorouter run. Start one with `autoroute`.")
+        return jobs[0]
+
+    @server.tool(title="Install the autorouter", annotations=DOWNLOAD)
+    async def install_autorouter() -> dict[str, Any]:
+        """Download KiCadRoutingTools (MIT, about 16 MB) from GitHub and the Python packages it
+        needs from PyPI (about 60 MB) into the user's home folder. Ask the user before calling this."""
+        try:
+            return await asyncio.to_thread(router.install)
+        except Exception as exc:
+            raise ToolError(f"Could not install the autorouter: {exc}") from exc
+
+    @server.tool(title="Autoroute the board", annotations=READ_ONLY)
+    async def autoroute(replace_existing: bool = False) -> dict[str, Any]:
+        """Start routing a copy of the live board; the board itself does not change. Parts stay
+        where they are. Takes minutes: follow with `autoroute_status`.
+        replace_existing: route from nothing instead of completing the present tracks.
+        Locked tracks stay either way."""
+
+        def start() -> None:
+            if jobs and jobs[0].result is None and not jobs[0].wait(0):
+                raise ToolError("The autorouter is already running. Use `autoroute_status` or `cancel_autoroute`.")
+            if jobs:
+                jobs.pop().close()
+            try:
+                jobs.append(router.Job(link.design_inputs(), replace_existing, link.kicad_cli()))
+            except Exception as exc:
+                raise ToolError(f"Could not start the autorouter: {exc}") from exc
+
+        await asyncio.to_thread(start)
+        return {"state": "running", "summary": "Routing a copy of the board. Call `autoroute_status`."}
+
+    @server.tool(title="Autorouter status", annotations=READ_ONLY)
+    async def autoroute_status(wait_s: int = 30) -> dict[str, Any]:
+        """Wait up to wait_s seconds (at most 50) for the autorouter and report how far it is.
+        When it is done, gives KiCad's rule check of the routed copy."""
+        job = current_job()
+        if not await asyncio.to_thread(job.wait, min(max(wait_s, 0), 50)):
+            return {"state": "running", **job.progress()}
+        try:
+            result = await asyncio.to_thread(job.finish, check_copy)
+        except Exception as exc:
+            raise ToolError(f"The autorouter gave no usable result: {exc}") from exc
+        return {"state": "done", **result["verdict"], "drc": result["drc"]}
+
+    @server.tool(title="Apply the autorouted tracks", annotations=DELETE)
+    async def apply_autoroute(accept_errors: bool = False, dry_run: bool = False) -> dict[str, Any]:
+        """Put the finished autorouter result on the live board as one step that Ctrl+Z undoes.
+        Refuses when routing added DRC errors or the board changed meanwhile.
+        accept_errors: apply it despite new DRC errors."""
+        job = current_job()
+        if job.result is None:
+            raise ToolError("The result is not ready. Call `autoroute_status` until it is done.")
+
+        def apply() -> dict[str, Any]:
+            verdict = job.result["verdict"]
+            if not verdict["clean"] and not accept_errors:
+                raise ToolError("Nothing was changed. " + verdict["summary"])
+            live = link.design_inputs().board_text or ""
+            plan = json.loads(_core.router_plan(job.inputs.board_text, live, job.result["routed"]))
+            result = commit(plan, dry_run)
+            if dry_run:
+                result.pop("planned")  # over a thousand edits; the summary counts them
+                return result
+            jobs.pop().close()
+            try:
+                link.refill_zones()
+            except Exception as exc:
+                result["warnings"].append(f"The tracks are on the board, but KiCad could not refill the zones: {exc}")
+            return result
+
+        try:
+            return await asyncio.to_thread(apply)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+
+    @server.tool(title="Cancel the autorouter", annotations=READ_ONLY)
+    async def cancel_autoroute() -> dict[str, Any]:
+        """Stop the autorouter and drop its result. The live board does not change."""
+        job = current_job()
+        jobs.clear()
+        await asyncio.to_thread(job.close)
+        return {"summary": "Autorouter stopped."}
 
     @server.tool(title="Run ERC", annotations=READ_ONLY)
     async def run_erc(project: str | None = None) -> dict[str, Any]:

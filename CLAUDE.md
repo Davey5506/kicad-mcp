@@ -49,6 +49,12 @@ It must report no errors. Do not commit the demo files.
 * Pad position on the board = footprint + (x cos θ + y sin θ, -x sin θ + y cos θ), with Y down. The demo check confirms this on thousands of track ends.
 * Edits go through one commit (`begin_commit` / `push_commit`, `drop_commit` on error) so one Ctrl+Z undoes them.
 
+## Autorouter
+
+* `router.rs` pins one KiCadRoutingTools release by checksum. To update, change the version, URL and SHA-256 together and route a real board again.
+* On Windows, KiCad's `python.exe` in a venv hands over to `pythonw.exe`, which has no console, so every program that one starts opens a terminal window. `autoroute.keep_quiet` patches the router's environment against this; `CREATE_NO_WINDOW` on the first process is not enough.
+* Processes the server starts must not inherit its stdin, which carries the MCP messages.
+
 ## Schematic source
 
 * The netlist reader takes sheet text through `source::SheetSource`. `Files` reads disk (KiCad 9 and 10); `Live` holds the sheets KiCad 11 sends (`Schematic.for_sheet(sheet).get_as_string()`) and falls back to disk per sheet.

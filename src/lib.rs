@@ -235,6 +235,12 @@ fn claude_config_path(
     install::config_path(&m).map_err(pyo3::exceptions::PyValueError::new_err)
 }
 
+/// The Python that Claude Desktop should start the server with.
+#[pyfunction]
+fn server_python(executable: &str) -> String {
+    install::server_python(executable)
+}
+
 /// Adds the server to Claude Desktop config text. Returns (new text, replaced).
 #[pyfunction]
 #[pyo3(signature = (existing, *, name, command, args))]
@@ -255,6 +261,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(prepare_check, m)?)?;
     m.add_function(wrap_pyfunction!(finish_check, m)?)?;
     m.add_function(wrap_pyfunction!(claude_config_path, m)?)?;
+    m.add_function(wrap_pyfunction!(server_python, m)?)?;
     m.add_function(wrap_pyfunction!(merge_claude_config, m)?)?;
     m.add_class::<PyDesign>()?;
     Ok(())

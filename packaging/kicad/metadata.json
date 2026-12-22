@@ -1,0 +1,23 @@
+{
+  "$schema": "https://go.kicad.org/pcm/schemas/v1",
+  "name": "KiCad MCP",
+  "description": "Lets Claude read, check and edit the open KiCad design.",
+  "description_full": "An MCP server for a live KiCad session. After installing, press the Connect Claude to KiCad button in the PCB editor and restart Claude Desktop. Needs the KiCad API turned on in Preferences > Plugins, and an internet connection the first time to fetch its Python dependencies.",
+  "identifier": "com.github.davey5506.kicad-mcp",
+  "type": "plugin",
+  "author": {
+    "name": "Davey5506",
+    "contact": { "web": "https://github.com/Davey5506" }
+  },
+  "license": "MIT",
+  "resources": { "homepage": "https://github.com/Davey5506/kicad-mcp" },
+  "versions": [
+    {
+      "version": "filled in by build_plugin.py",
+      "status": "testing",
+      "kicad_version": "9.0",
+      "platforms": ["windows", "macos", "linux"],
+      "runtime": "ipc"
+    }
+  ]
+}

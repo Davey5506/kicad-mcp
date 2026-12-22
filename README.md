@@ -100,9 +100,35 @@ and runs the `kicad-cli` that ships with the running KiCad there. ERC and the
 BOM read the saved schematic. The core reads the JSON reports back into a short
 summary with the first 100 violations.
 
-## Set up (Windows)
+## Install as a KiCad plugin
 
-1. Install Python 3.10 or newer and KiCad 9 or 10.
+One zip works on Windows, Linux (x86-64) and Apple silicon Macs.
+
+1. Get `kicad-mcp-plugin-<version>.zip` from the
+   [releases](https://github.com/Davey5506/kicad-mcp/releases), or from the
+   artifacts of a
+   [Release workflow](https://github.com/Davey5506/kicad-mcp/actions/workflows/release.yml)
+   run. Do not unzip it.
+2. In KiCad, open **Plugin and Content Manager > Install from File...** and
+   pick the zip.
+3. Open **Preferences > Plugins** and turn on the KiCad API.
+4. Open a board in the PCB editor. KiCad now sets up the plugin's Python
+   environment in the background. This needs the internet, because the
+   dependencies come from PyPI.
+5. Press **Connect Claude to KiCad** in the toolbar when it appears, then
+   restart Claude Desktop. Press it again after moving to a new KiCad version.
+
+Claude Desktop starts the server itself, from the plugin's environment, so the
+button is only for setup. Quit Claude Desktop before updating the plugin:
+Windows cannot replace files that are in use.
+
+The plugin needs Python 3.11 or newer. If the button never appears, check which
+Python KiCad uses in **Preferences > Plugins**, then right-click the action
+there and choose **Recreate Plugin Environment**.
+
+## Set up without the plugin (Windows)
+
+1. Install Python 3.11 or newer and KiCad 9 or 10.
 2. In KiCad, open **Preferences > Plugins** and turn on the KiCad API. Open your project and its board in the PCB editor.
 3. Install the server. Either take a wheel from the
    [Release workflow](https://github.com/Davey5506/kicad-mcp/actions/workflows/release.yml)
@@ -110,7 +136,7 @@ summary with the first 100 violations.
 
    ```powershell
    py -m venv $HOME\kicad-mcp
-   & $HOME\kicad-mcp\Scripts\pip install kicad_mcp-0.1.0-cp310-abi3-win_amd64.whl
+   & $HOME\kicad-mcp\Scripts\pip install (Get-Item kicad_mcp-*-win_amd64.whl)
    ```
 
    or build from source with [Rust](https://rustup.rs/) installed:
@@ -158,6 +184,13 @@ maturin develop            # build the module into the active venv
 pytest                     # Python layer, no KiCad needed
 ```
 
+### Release
+
+Set the new version in `pyproject.toml` and `Cargo.toml`, merge, then push a
+matching tag such as `v0.2.0`. The Release workflow builds the wheels, packs
+them into the plugin zip, installs that zip the way KiCad does on Windows,
+macOS and Linux, and attaches everything to a GitHub release.
+
 ## Layout
 
 ```
@@ -174,5 +207,6 @@ src/                 Rust core and its PyO3 bindings (lib.rs)
   source.rs          schematic text from files or from KiCad 11 over IPC
   install.rs         Claude Desktop config location and merge
 python/kicad_mcp/    MCP server (server.py), KiCad connection (link.py), CLI (__main__.py)
+packaging/           KiCad plugin files, the script that zips them and its check
 tests/               Python tests (fake KiCad link), Rust fixture and demo checks
 ```

@@ -7,7 +7,7 @@ name = "kicad-mcp"
 version = "0.1.0"
 description = "MCP server that drives a live KiCad 9/10 instance. Python interface, Rust core."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = [
     "kicad-python>=0.9",

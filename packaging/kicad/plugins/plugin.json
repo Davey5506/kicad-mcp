@@ -1,0 +1,22 @@
+{
+  "$schema": "https://go.kicad.org/api/schemas/v1",
+  "identifier": "com.github.davey5506.kicad-mcp",
+  "name": "KiCad MCP",
+  "description": "Lets Claude read, check and edit the open KiCad design through an MCP server.",
+  "runtime": {
+    "type": "python",
+    "min_version": "3.11"
+  },
+  "actions": [
+    {
+      "identifier": "com.github.davey5506.kicad-mcp.connect",
+      "name": "Connect Claude to KiCad",
+      "description": "Adds the KiCad MCP server to Claude Desktop",
+      "show-button": true,
+      "scopes": ["pcb"],
+      "entrypoint": "connect_claude.py",
+      "icons-light": ["icon-24.png", "icon-48.png"],
+      "icons-dark": ["icon-24.png", "icon-48.png"]
+    }
+  ]
+}

@@ -65,10 +65,24 @@ def _layer(name: str) -> int:
 def _zone(op: dict[str, Any]) -> Any:
     from kipy.board_types import Zone
     from kipy.geometry import PolygonWithHoles, PolyLineNode
+    from kipy.proto.board.board_types_pb2 import ZoneConnectionStyle, ZoneType
 
     z = Zone()
+    z.name = op["name"]
     z.layers = [_layer(name) for name in op["layers"]]
+    outline = PolygonWithHoles()
+    for x, y in op["points"]:
+        outline.outline.append(PolyLineNode.from_xy(x, y))
+    outline.outline.closed = True
+    z.outline = outline
+    if op["keepout"] is not None:
+        z.type = ZoneType.ZT_RULE_AREA
+        z.proto.rule_area_settings.SetInParent()  # replaces the copper settings
+        for name in op["keepout"]:
+            setattr(z.proto.rule_area_settings, name, True)
+        return z
     z.proto.copper_settings.net.name = op["net"]
+    z.proto.copper_settings.connection.zone_connection = ZoneConnectionStyle.Value(op["connection"])
     z.priority = op["priority"]
     if op["clearance_nm"] is not None:
         z.clearance = op["clearance_nm"]
@@ -79,11 +93,6 @@ def _zone(op: dict[str, Any]) -> Any:
         spokes.gap.value_nm = op["thermal_gap_nm"]
     if op["thermal_width_nm"] is not None:
         spokes.width.value_nm = op["thermal_width_nm"]
-    outline = PolygonWithHoles()
-    for x, y in op["points"]:
-        outline.outline.append(PolyLineNode.from_xy(x, y))
-    outline.outline.closed = True
-    z.outline = outline
     return z
 
 

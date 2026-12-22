@@ -386,6 +386,7 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
             try:
                 proc = subprocess.run(
                     argv,
+                    stdin=subprocess.DEVNULL,  # the server's own stdin carries the MCP messages
                     capture_output=True,
                     text=True,
                     errors="replace",
@@ -420,8 +421,7 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
 
     def check_copy(inputs: DesignInputs) -> dict[str, Any]:
         version = link.collect().kicad_version
-        refill = version is not None and version[0] >= 10
-        return run_cli("drc", inputs=inputs, schematic_parity=False, refill_zones=refill)
+        return run_cli("drc", inputs=inputs, schematic_parity=False, refill_zones_for=version)
 
     def current_job() -> router.Job:
         if not jobs:

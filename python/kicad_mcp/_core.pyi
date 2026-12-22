@@ -44,7 +44,7 @@ def prepare_check(
     schematic_texts: list[tuple[str, str]] | None = None,
     output_dir: str | None = None,
     schematic_parity: bool = True,
-    refill_zones: bool = False,
+    refill_zones_for: tuple[int, int, int] | None = None,
 ) -> str: ...
 def finish_check(
     prepared: str,

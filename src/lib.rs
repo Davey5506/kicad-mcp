@@ -170,7 +170,7 @@ fn read_design(
 /// Stages the board and returns the kicad-cli command for a check or export,
 /// as JSON. Raises ValueError when the request cannot run.
 #[pyfunction]
-#[pyo3(signature = (*, kind, work_dir, cli, project_path = None, project_name = None, board_filename = None, board_text = None, schematic_texts = None, output_dir = None, schematic_parity = true, sheet = None, refill_zones = false))]
+#[pyo3(signature = (*, kind, work_dir, cli, project_path = None, project_name = None, board_filename = None, board_text = None, schematic_texts = None, output_dir = None, schematic_parity = true, sheet = None, refill_zones_for = None))]
 #[allow(clippy::too_many_arguments)]
 fn prepare_check(
     py: Python<'_>,
@@ -185,7 +185,7 @@ fn prepare_check(
     output_dir: Option<String>,
     schematic_parity: bool,
     sheet: Option<String>,
-    refill_zones: bool,
+    refill_zones_for: Option<VersionTuple>,
 ) -> PyResult<String> {
     let req = checks::Request {
         kind,
@@ -201,7 +201,7 @@ fn prepare_check(
         schematic_parity,
         cli,
         sheet,
-        refill_zones,
+        refill_zones_for,
     };
     py.detach(|| checks::prepare(&req))
         .map(|p| p.to_json().to_string())

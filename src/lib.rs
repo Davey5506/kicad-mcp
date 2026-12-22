@@ -15,6 +15,7 @@ pub mod netlist;
 pub mod place;
 pub mod project;
 pub mod route;
+pub mod router;
 pub mod scene;
 pub mod schematic;
 pub mod schfile;
@@ -169,7 +170,7 @@ fn read_design(
 /// Stages the board and returns the kicad-cli command for a check or export,
 /// as JSON. Raises ValueError when the request cannot run.
 #[pyfunction]
-#[pyo3(signature = (*, kind, work_dir, cli, project_path = None, project_name = None, board_filename = None, board_text = None, schematic_texts = None, output_dir = None, schematic_parity = true, sheet = None))]
+#[pyo3(signature = (*, kind, work_dir, cli, project_path = None, project_name = None, board_filename = None, board_text = None, schematic_texts = None, output_dir = None, schematic_parity = true, sheet = None, refill_zones = false))]
 #[allow(clippy::too_many_arguments)]
 fn prepare_check(
     py: Python<'_>,
@@ -184,6 +185,7 @@ fn prepare_check(
     output_dir: Option<String>,
     schematic_parity: bool,
     sheet: Option<String>,
+    refill_zones: bool,
 ) -> PyResult<String> {
     let req = checks::Request {
         kind,
@@ -199,6 +201,7 @@ fn prepare_check(
         schematic_parity,
         cli,
         sheet,
+        refill_zones,
     };
     py.detach(|| checks::prepare(&req))
         .map(|p| p.to_json().to_string())
@@ -354,6 +357,71 @@ fn merge_claude_config(
     install::merge(existing, name, command, &args).map_err(pyo3::exceptions::PyValueError::new_err)
 }
 
+/// Runs the autorouter's logic. Requests and answers are JSON text; ValueError
+/// carries what to tell the user.
+#[pyfunction]
+fn router_install_plan(home: &str, platform: &str, machine: &str) -> PyResult<String> {
+    router::install_plan(home, platform, machine)
+        .map(|v| v.to_string())
+        .map_err(pyo3::exceptions::PyValueError::new_err)
+}
+
+/// Stages a copy of the live board and returns the router's command as JSON.
+#[pyfunction]
+#[pyo3(signature = (*, work_dir, home, platform, replace_existing, project_path = None, project_name = None, board_filename = None, board_text = None, schematic_texts = None))]
+#[allow(clippy::too_many_arguments)]
+fn router_prepare(
+    py: Python<'_>,
+    work_dir: String,
+    home: String,
+    platform: String,
+    replace_existing: bool,
+    project_path: Option<String>,
+    project_name: Option<String>,
+    board_filename: Option<String>,
+    board_text: Option<String>,
+    schematic_texts: Option<Vec<(String, String)>>,
+) -> PyResult<String> {
+    let inputs = project::Inputs {
+        project_path,
+        project_name,
+        board_filename,
+        board_text,
+        schematic_texts,
+    };
+    py.detach(|| {
+        router::prepare(
+            &inputs,
+            work_dir.as_ref(),
+            &home,
+            &platform,
+            replace_existing,
+        )
+    })
+    .map(|v| v.to_string())
+    .map_err(pyo3::exceptions::PyValueError::new_err)
+}
+
+#[pyfunction]
+fn router_progress(log: &str) -> String {
+    router::progress(log).to_string()
+}
+
+/// Plans the edit that brings the routed copy's copper to the live board.
+#[pyfunction]
+fn router_plan(py: Python<'_>, started: &str, live: &str, routed: &str) -> PyResult<String> {
+    py.detach(|| router::plan(started, live, routed))
+        .map(|p| p.to_json().to_string())
+        .map_err(pyo3::exceptions::PyValueError::new_err)
+}
+
+/// Compares two `finish_check` results, from before and after routing.
+#[pyfunction]
+fn router_verdict(before: &str, after: &str) -> String {
+    let read = |t: &str| serde_json::from_str(t).unwrap_or_default();
+    router::verdict(&read(before), &read(after)).to_string()
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
@@ -366,6 +434,11 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(merge_claude_config, m)?)?;
     m.add_function(wrap_pyfunction!(find_kicad_cli, m)?)?;
     m.add_function(wrap_pyfunction!(svg_to_png, m)?)?;
+    m.add_function(wrap_pyfunction!(router_install_plan, m)?)?;
+    m.add_function(wrap_pyfunction!(router_prepare, m)?)?;
+    m.add_function(wrap_pyfunction!(router_progress, m)?)?;
+    m.add_function(wrap_pyfunction!(router_plan, m)?)?;
+    m.add_function(wrap_pyfunction!(router_verdict, m)?)?;
     m.add_class::<PyDesign>()?;
     m.add_class::<PySchematic>()?;
     Ok(())

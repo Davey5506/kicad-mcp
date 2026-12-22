@@ -145,8 +145,8 @@ def test_apply_ops_uses_kipy_types():
     assert board.calls == [
         ("get", ["u1"]),
         ("update", 1),
+        ("remove", ["t1"]),  # before the new copper, so a replaced track never overlaps
         ("create", ["Track", "Via"]),
-        ("remove", ["t1"]),
     ]
 
 

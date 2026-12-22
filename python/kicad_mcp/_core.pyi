@@ -44,6 +44,7 @@ def prepare_check(
     schematic_texts: list[tuple[str, str]] | None = None,
     output_dir: str | None = None,
     schematic_parity: bool = True,
+    refill_zones: bool = False,
 ) -> str: ...
 def finish_check(
     prepared: str,
@@ -64,3 +65,19 @@ def server_python(executable: str) -> str: ...
 def merge_claude_config(
     existing: str | None, *, name: str, command: str, args: list[str]
 ) -> tuple[str, bool]: ...
+def router_install_plan(home: str, platform: str, machine: str) -> str: ...
+def router_prepare(
+    *,
+    work_dir: str,
+    home: str,
+    platform: str,
+    replace_existing: bool,
+    project_path: str | None = None,
+    project_name: str | None = None,
+    board_filename: str | None = None,
+    board_text: str | None = None,
+    schematic_texts: list[tuple[str, str]] | None = None,
+) -> str: ...
+def router_progress(log: str) -> str: ...
+def router_plan(started: str, live: str, routed: str) -> str: ...
+def router_verdict(before: str, after: str) -> str: ...

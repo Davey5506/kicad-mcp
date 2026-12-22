@@ -47,6 +47,11 @@ what they draw. They have not been tried on Windows or with KiCad 9.
 | `delete_routing` | Remove a net's tracks (one layer or all) and its vias. |
 | `set_locked` | Lock or unlock parts. |
 | `refill_zones` | Refill every copper zone. |
+| `install_autorouter` | Download KiCadRoutingTools and the Python packages it needs. Claude asks first. |
+| `autoroute` | Start routing a copy of the board. Parts and locked tracks stay where they are. |
+| `autoroute_status` | How far the autorouter is, then KiCad's rule check of the result. |
+| `apply_autoroute` | Put the result on the live board, as one step to undo. |
+| `cancel_autoroute` | Stop the autorouter. |
 | `save_board` | Save the live board to its file. |
 | `run_drc` | KiCad's design rule check on the live board, unsaved edits included, with schematic parity. |
 | `run_erc` | KiCad's electrical rules check on the saved schematic, of the open project or another. |
@@ -61,6 +66,19 @@ what they draw. They have not been tried on Windows or with KiCad 9.
 
 The server reads the design as soon as it starts and keeps that copy until
 `design_snapshot` is called with `refresh=true`.
+
+## Autorouter
+
+The autorouter is [KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools)
+(MIT), a separate program that `install_autorouter` downloads from GitHub, checks
+against a fixed checksum and keeps in `.kicad-mcp/router` in your home folder with
+its own Python environment. It is not part of this repository.
+
+It works on a copy of the board, so nothing changes in KiCad until
+`apply_autoroute`. That refuses a result with more DRC errors than before, or a
+board that was edited meanwhile. It follows the design rules in the saved project
+file, so save the project after changing them. A dense board takes minutes and may
+end with a few connections left to route by hand; `autoroute_status` counts them.
 
 ## How the design is read
 
@@ -279,12 +297,13 @@ src/                 Rust core and its PyO3 bindings (lib.rs)
   schtools.rs        what the schematic tools do, on top of the files above
   design.rs          schematic and board merge and checks
   edit.rs            plans and checks board edits
+  router.rs          autorouter download, command, result check and board edit
   checks.rs          kicad-cli commands, staging and DRC/ERC report reading
   project.rs         finds the project files and loads everything
   views.rs           JSON the tools return
   source.rs          schematic text from files or from KiCad 11 over IPC
   install.rs         Claude Desktop config location and merge
-python/kicad_mcp/    MCP server (server.py), KiCad connection (link.py), CLI (__main__.py)
+python/kicad_mcp/    MCP server (server.py), KiCad connection (link.py), autorouter runs (autoroute.py), CLI (__main__.py)
 packaging/           KiCad plugin files, the script that zips them and its check
 tests/               Python tests (fake KiCad link), Rust drawing tests, fixtures and demo checks
 ```

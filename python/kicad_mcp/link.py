@@ -62,6 +62,31 @@ def _layer(name: str) -> int:
     return BoardLayer.Value("BL_" + name.replace(".", "_"))
 
 
+def _zone(op: dict[str, Any]) -> Any:
+    from kipy.board_types import Zone
+    from kipy.geometry import PolygonWithHoles, PolyLineNode
+
+    z = Zone()
+    z.layers = [_layer(name) for name in op["layers"]]
+    z.proto.copper_settings.net.name = op["net"]
+    z.priority = op["priority"]
+    if op["clearance_nm"] is not None:
+        z.clearance = op["clearance_nm"]
+    if op["min_thickness_nm"] is not None:
+        z.min_thickness = op["min_thickness_nm"]
+    spokes = z.proto.copper_settings.connection.thermal_spokes
+    if op["thermal_gap_nm"] is not None:
+        spokes.gap.value_nm = op["thermal_gap_nm"]
+    if op["thermal_width_nm"] is not None:
+        spokes.width.value_nm = op["thermal_width_nm"]
+    outline = PolygonWithHoles()
+    for x, y in op["points"]:
+        outline.outline.append(PolyLineNode.from_xy(x, y))
+    outline.outline.closed = True
+    z.outline = outline
+    return z
+
+
 def apply_ops(board: Any, ops: list[dict[str, Any]]) -> dict[str, int]:
     """Carries out a plan from the Rust core on a kipy board, inside a commit
     the caller opened. Each op already holds KiCad's units and ids."""
@@ -69,7 +94,7 @@ def apply_ops(board: Any, ops: list[dict[str, Any]]) -> dict[str, int]:
     from kipy.geometry import Angle, Vector2
     from kipy.proto.common.types import KIID
 
-    done = {"moved": 0, "flipped": 0, "tracks": 0, "vias": 0, "deleted": 0, "locked": 0}
+    done = {"moved": 0, "flipped": 0, "tracks": 0, "vias": 0, "zones": 0, "deleted": 0, "locked": 0}
     by_id = {
         op["uuid"]: op for op in ops if op["op"] in ("move", "lock")
     }
@@ -110,6 +135,11 @@ def apply_ops(board: Any, ops: list[dict[str, Any]]) -> dict[str, int]:
     if updated:
         board.update_items(updated)
 
+    for op in ops:
+        if op["op"] == "delete":
+            board.remove_items_by_id([KIID(value=u) for u in op["uuids"]])
+            done["deleted"] += len(op["uuids"])
+
     new = []
     for op in ops:
         if op["op"] == "track":
@@ -129,13 +159,11 @@ def apply_ops(board: Any, ops: list[dict[str, Any]]) -> dict[str, int]:
             v.net = Net(name=op["net"])
             new.append(v)
             done["vias"] += 1
+        elif op["op"] == "zone":
+            new.append(_zone(op))
+            done["zones"] += 1
     if new:
         board.create_items(new)
-
-    for op in ops:
-        if op["op"] == "delete":
-            board.remove_items_by_id([KIID(value=u) for u in op["uuids"]])
-            done["deleted"] += len(op["uuids"])
     return {k: v for k, v in done.items() if v}
 
 

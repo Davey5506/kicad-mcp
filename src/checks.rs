@@ -129,6 +129,8 @@ pub struct Request {
     pub cli: String,
     /// The schematic sheet to draw, for `svg`.
     pub sheet: Option<String>,
+    /// Refill the copper zones before a rule check. Needs KiCad 10.
+    pub refill_zones: bool,
 }
 
 /// Works out the kicad-cli command for a request, staging the board first.
@@ -199,6 +201,9 @@ pub fn prepare(req: &Request) -> Result<Prepared, String> {
             );
             if req.schematic_parity {
                 argv.push("--schematic-parity".into());
+            }
+            if req.refill_zones {
+                argv.push("--refill-zones".into());
             }
             argv.extend(["--output".into(), s(&r), s(&b)]);
             (Some(r), None)
@@ -603,6 +608,7 @@ mod tests {
             schematic_parity: true,
             cli: "kicad-cli".into(),
             sheet: None,
+            refill_zones: false,
         }
     }
 

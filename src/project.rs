@@ -52,21 +52,35 @@ pub struct Loaded {
 
 pub fn project_dir(inputs: &Inputs) -> Option<PathBuf> {
     let p = PathBuf::from(inputs.project_path.as_deref()?);
-    if p.extension()
-        .is_some_and(|e| e == "kicad_pro" || e == "kicad_pcb" || e == "kicad_sch")
-    {
+    if is_project_file(&p) {
         p.parent().map(Path::to_path_buf)
     } else {
         Some(p)
     }
 }
 
+fn is_project_file(p: &Path) -> bool {
+    p.extension()
+        .is_some_and(|e| e == "kicad_pro" || e == "kicad_pcb" || e == "kicad_sch")
+}
+
 /// Candidate stems for the root schematic, best first.
 fn stems(inputs: &Inputs) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(p) = inputs.project_path.as_deref().map(Path::new) {
-        if p.extension().is_some() {
+        if is_project_file(p) {
             out.extend(p.file_stem().map(|s| s.to_string_lossy().into_owned()));
+        } else if inputs.project_name.is_none() {
+            // A folder names its project through its one .kicad_pro file.
+            let mut found = std::fs::read_dir(p)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|f| f.extension().is_some_and(|e| e == "kicad_pro"));
+            if let (Some(only), None) = (found.next(), found.next()) {
+                out.extend(only.file_stem().map(|s| s.to_string_lossy().into_owned()));
+            }
         }
     }
     out.extend(inputs.project_name.clone());
@@ -80,6 +94,11 @@ fn stems(inputs: &Inputs) -> Vec<String> {
     out.retain(|s| !s.is_empty());
     out.dedup();
     out
+}
+
+/// The project's name, from its files or from KiCad.
+pub fn name(inputs: &Inputs) -> Option<String> {
+    stems(inputs).into_iter().next()
 }
 
 pub fn locate(inputs: &Inputs, ext: &str) -> Option<PathBuf> {
@@ -228,6 +247,16 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(locate(&pro, "kicad_sch"), Some(dir.join("other.kicad_sch")));
+        // A folder with several sheets goes by its project file.
+        std::fs::write(dir.join("other.kicad_pro"), "{}").unwrap();
+        let folder = Inputs {
+            project_path: Some(dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            locate(&folder, "kicad_sch"),
+            Some(dir.join("other.kicad_sch"))
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

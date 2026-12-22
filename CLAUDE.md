@@ -8,7 +8,7 @@ Python only moves data between Claude, KiCad and Rust. Any decision or computati
 
 ## KiCad facts
 
-* KiCad 9 and 10: the IPC API reaches the PCB editor only. The schematic comes from the `.kicad_sch` files.
+* KiCad 9 and 10: the IPC API reaches the PCB editor only. The schematic is read from and drawn in the `.kicad_sch` files.
 * KiCad 11 adds schematic IPC; treat it as unstable until 11.0 ships.
 * The MCP SDK is v2: use `mcp.server.mcpserver.MCPServer`, not `FastMCP`.
 
@@ -29,6 +29,18 @@ It must report no errors. Do not commit the demo files.
 * Only `power_in` pins of power symbols name a net, by the symbol's value. PWR_FLAG pins do not.
 * Bus aliases apply project-wide. A bus sheet pin maps onto the parent bus by member key, or by position when the names differ.
 * Auto names prefer non-passive pins, then named pins, then the smallest name string. Multi-unit parts add the unit letter (`U1A`).
+
+* A global label or power symbol also joins local and hierarchical labels of the same text on its sheet.
+* `~{X}`, `_{X}` and `^{X}` are text formatting, not bus groups. Group members are separated by spaces or commas.
+* A bus with no label is named by its sheet pins, for wires that leave it through a bus entry.
+
+## Schematic drawing
+
+* `draw.rs` splices text into the sheet and never rewrites the rest. Every plan ends by rebuilding the netlist: an edit that changes a connection nobody asked for must fail, not warn.
+* KiCad locks an open schematic with `~NAME.kicad_sch.lck` next to the root sheet (seen in 10.0.9). KiCad does not reload a changed file by itself; the user needs File > Revert.
+* A field's text angle and justification are stored relative to its symbol's rotation.
+* KiCad 10's global `sym-lib-table` can hold one row of type `Table` that points to the stock table.
+* KiCad 10 installs on Ubuntu from `ppa:kicad/kicad-10.0-releases`. `kicad-cli sch export netlist` is the best check of the reader and of drawn sheets.
 
 ## Board facts learned from KiCad's files
 

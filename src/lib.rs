@@ -8,14 +8,21 @@ pub mod bus;
 pub mod checks;
 pub mod compat;
 pub mod design;
+pub mod draw;
 pub mod edit;
 pub mod install;
 pub mod netlist;
+pub mod place;
 pub mod project;
+pub mod route;
+pub mod scene;
 pub mod schematic;
+pub mod schfile;
+pub mod schtools;
 pub mod sexpr;
 pub mod source;
 pub mod status;
+pub mod symlib;
 pub mod views;
 
 use pyo3::prelude::*;
@@ -162,7 +169,7 @@ fn read_design(
 /// Stages the board and returns the kicad-cli command for a check or export,
 /// as JSON. Raises ValueError when the request cannot run.
 #[pyfunction]
-#[pyo3(signature = (*, kind, work_dir, cli, project_path = None, project_name = None, board_filename = None, board_text = None, schematic_texts = None, output_dir = None, schematic_parity = true))]
+#[pyo3(signature = (*, kind, work_dir, cli, project_path = None, project_name = None, board_filename = None, board_text = None, schematic_texts = None, output_dir = None, schematic_parity = true, sheet = None))]
 #[allow(clippy::too_many_arguments)]
 fn prepare_check(
     py: Python<'_>,
@@ -176,6 +183,7 @@ fn prepare_check(
     schematic_texts: Option<Vec<(String, String)>>,
     output_dir: Option<String>,
     schematic_parity: bool,
+    sheet: Option<String>,
 ) -> PyResult<String> {
     let req = checks::Request {
         kind,
@@ -190,6 +198,7 @@ fn prepare_check(
         output_dir,
         schematic_parity,
         cli,
+        sheet,
     };
     py.detach(|| checks::prepare(&req))
         .map(|p| p.to_json().to_string())
@@ -215,6 +224,98 @@ fn finish_check(
         report_text.as_deref(),
     )
     .to_string()
+}
+
+/// The schematic tools for one project. Requests and answers are JSON text;
+/// ValueError carries what to tell the user.
+#[pyclass(name = "Schematic", frozen)]
+struct PySchematic {
+    context: schtools::Context,
+}
+
+fn answer(r: Result<serde_json::Value, String>) -> PyResult<String> {
+    r.map(|v| v.to_string())
+        .map_err(pyo3::exceptions::PyValueError::new_err)
+}
+
+#[pymethods]
+impl PySchematic {
+    #[new]
+    #[pyo3(signature = (*, project_path = None, project_name = None, board_filename = None, cli = None, kicad_version = None))]
+    fn new(
+        project_path: Option<String>,
+        project_name: Option<String>,
+        board_filename: Option<String>,
+        cli: Option<String>,
+        kicad_version: Option<VersionTuple>,
+    ) -> PySchematic {
+        PySchematic {
+            context: schtools::Context {
+                machine: symlib::Machine::current(cli, kicad_version.map(|v| (v.0, v.1))),
+                inputs: project::Inputs {
+                    project_path,
+                    project_name,
+                    board_filename,
+                    ..Default::default()
+                },
+            },
+        }
+    }
+
+    fn search(&self, py: Python<'_>, query: &str, limit: usize) -> String {
+        py.detach(|| self.context.search(query, limit)).to_string()
+    }
+
+    fn symbol(&self, py: Python<'_>, lib_id: &str) -> PyResult<String> {
+        answer(py.detach(|| self.context.symbol(lib_id)))
+    }
+
+    #[pyo3(signature = (*, name = None, folder = None, title = None, paper = "A4"))]
+    fn create(
+        &self,
+        name: Option<&str>,
+        folder: Option<&str>,
+        title: Option<&str>,
+        paper: &str,
+    ) -> PyResult<String> {
+        answer(self.context.create(name, folder, title, paper))
+    }
+
+    fn edit(&self, py: Python<'_>, request: &str, dry_run: bool, saved: bool) -> PyResult<String> {
+        let request = serde_json::from_str(request)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("Bad request: {e}")))?;
+        answer(py.detach(|| self.context.edit(&request, dry_run, saved)))
+    }
+
+    fn undo(&self, saved: bool) -> PyResult<String> {
+        answer(self.context.undo(saved))
+    }
+
+    #[pyo3(signature = (sheet = None, references = Vec::new()))]
+    fn read(
+        &self,
+        py: Python<'_>,
+        sheet: Option<&str>,
+        references: Vec<String>,
+    ) -> PyResult<String> {
+        answer(py.detach(|| self.context.read(sheet, &references)))
+    }
+}
+
+/// A kicad-cli that exists: `named`, or one in KiCad's usual places.
+#[pyfunction]
+#[pyo3(signature = (named = None))]
+fn find_kicad_cli(named: Option<String>) -> Option<String> {
+    symlib::Machine::current(named, None)
+        .find_cli()
+        .map(|p| p.display().to_string())
+}
+
+/// Draws the SVG that `prepare_check(kind="svg")` made KiCad write, as PNG.
+#[pyfunction]
+fn svg_to_png(py: Python<'_>, svg: &str, width: u32) -> PyResult<Vec<u8>> {
+    py.detach(|| schtools::picture(svg, width))
+        .map_err(pyo3::exceptions::PyValueError::new_err)
 }
 
 /// Where Claude Desktop keeps its config on this machine.
@@ -263,6 +364,9 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(claude_config_path, m)?)?;
     m.add_function(wrap_pyfunction!(server_python, m)?)?;
     m.add_function(wrap_pyfunction!(merge_claude_config, m)?)?;
+    m.add_function(wrap_pyfunction!(find_kicad_cli, m)?)?;
+    m.add_function(wrap_pyfunction!(svg_to_png, m)?)?;
     m.add_class::<PyDesign>()?;
+    m.add_class::<PySchematic>()?;
     Ok(())
 }

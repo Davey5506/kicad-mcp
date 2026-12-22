@@ -27,6 +27,18 @@ pub struct LibPin {
     pub unit: u32,
     /// 0 means the pin belongs to every body style.
     pub body_style: u32,
+    /// Direction from the connection point towards the body, in degrees.
+    pub angle: i32,
+    pub length: i64,
+}
+
+/// The extent of the shapes drawn for one unit, in library coordinates.
+#[derive(Debug, Clone, Copy)]
+pub struct Shape {
+    pub unit: u32,
+    pub body_style: u32,
+    pub min: Pt,
+    pub max: Pt,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -36,6 +48,26 @@ pub struct LibSymbol {
     pub power_local: bool,
     pub unit_count: u32,
     pub pins: Vec<LibPin>,
+    pub shapes: Vec<Shape>,
+}
+
+/// Turns a library point (Y up) into an offset on the sheet (Y down).
+pub fn orient((x, y): Pt, angle: i32, mirror_x: bool, mirror_y: bool) -> Pt {
+    let (mut dx, mut dy) = (x, -y);
+    // Positive angles turn counterclockwise on screen.
+    (dx, dy) = match angle.rem_euclid(360) {
+        90 => (dy, -dx),
+        180 => (-dx, -dy),
+        270 => (-dy, dx),
+        _ => (dx, dy),
+    };
+    if mirror_x {
+        dy = -dy;
+    }
+    if mirror_y {
+        dx = -dx;
+    }
+    (dx, dy)
 }
 
 impl LibSymbol {
@@ -74,6 +106,18 @@ pub struct Symbol {
     pub on_board: bool,
     pub dnp: bool,
     pub instances: Vec<Instance>,
+    /// The visible fields.
+    pub texts: Vec<FieldText>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FieldText {
+    pub at: Pt,
+    pub text: String,
+    /// As stored, before the symbol's own rotation is applied.
+    pub angle: i32,
+    /// -1 for right, 0 for centred and 1 for left justified, as stored.
+    pub justify: i32,
 }
 
 impl Symbol {
@@ -82,22 +126,8 @@ impl Symbol {
     }
 
     /// Maps a library point (Y up) to a sheet point (Y down).
-    pub fn transform(&self, (x, y): Pt) -> Pt {
-        // Library Y is up and sheet Y is down.
-        let (mut dx, mut dy) = (x, -y);
-        // Positive angles turn counterclockwise on screen.
-        (dx, dy) = match self.angle.rem_euclid(360) {
-            90 => (dy, -dx),
-            180 => (-dx, -dy),
-            270 => (-dy, dx),
-            _ => (dx, dy),
-        };
-        if self.mirror_x {
-            dy = -dy;
-        }
-        if self.mirror_y {
-            dx = -dx;
-        }
+    pub fn transform(&self, p: Pt) -> Pt {
+        let (dx, dy) = orient(p, self.angle, self.mirror_x, self.mirror_y);
         (self.at.0 + dx, self.at.1 + dy)
     }
 }
@@ -114,6 +144,7 @@ pub struct Label {
     pub kind: LabelKind,
     pub text: String,
     pub at: Pt,
+    pub angle: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -128,6 +159,8 @@ pub struct SheetRef {
     pub name: String,
     pub file: String,
     pub pins: Vec<SheetPin>,
+    pub at: Pt,
+    pub size: Pt,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -135,6 +168,7 @@ pub struct SheetFile {
     pub uuid: String,
     pub version: String,
     pub title: String,
+    pub paper: String,
     pub lib_symbols: HashMap<String, LibSymbol>,
     pub symbols: Vec<Symbol>,
     pub wires: Vec<(Pt, Pt)>,
@@ -143,6 +177,8 @@ pub struct SheetFile {
     pub labels: Vec<Label>,
     pub sheets: Vec<SheetRef>,
     pub buses: Vec<(Pt, Pt)>,
+    /// The short diagonals between a bus and a wire, as their two ends.
+    pub bus_entries: Vec<(Pt, Pt)>,
     pub bus_aliases: HashMap<String, Vec<String>>,
 }
 
@@ -167,7 +203,7 @@ fn parse_unit_suffix(name: &str) -> (u32, u32) {
 }
 
 fn lib_pin(node: &Node, unit: u32, body_style: u32) -> Option<LibPin> {
-    let (x, y, _) = node.at()?;
+    let (x, y, angle) = node.at()?;
     Some(LibPin {
         number: node.value("number").unwrap_or("").to_string(),
         name: node.value("name").unwrap_or("").to_string(),
@@ -176,16 +212,67 @@ fn lib_pin(node: &Node, unit: u32, body_style: u32) -> Option<LibPin> {
         at: (to_iu(x), to_iu(y)),
         unit,
         body_style,
+        angle: angle.round() as i32,
+        length: node
+            .child("length")
+            .and_then(|l| l.arg_f64(0))
+            .map_or(0, to_iu),
     })
 }
 
-fn lib_symbol(node: &Node) -> LibSymbol {
+/// The points that bound a drawn shape. Text is left out: its size depends on the font.
+fn shape_points(node: &Node, out: &mut Vec<Pt>) {
+    match node.head() {
+        Some("rectangle" | "arc") => {
+            for k in ["start", "mid", "end"] {
+                out.extend(node.child(k).and_then(xy));
+            }
+        }
+        Some("circle") => {
+            let r = node
+                .child("radius")
+                .and_then(|r| r.arg_f64(0))
+                .map_or(0, to_iu);
+            if let Some((x, y)) = node.child("center").and_then(xy) {
+                out.extend([(x - r, y - r), (x + r, y + r)]);
+            }
+        }
+        Some("polyline" | "bezier") => {
+            if let Some(pts) = node.child("pts") {
+                out.extend(pts.children("xy").filter_map(xy));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn shape(node: &Node, unit: u32, body_style: u32) -> Option<Shape> {
+    let mut pts = Vec::new();
+    for item in node.as_list() {
+        shape_points(item, &mut pts);
+    }
+    Some(Shape {
+        unit,
+        body_style,
+        min: (
+            pts.iter().map(|p| p.0).min()?,
+            pts.iter().map(|p| p.1).min()?,
+        ),
+        max: (
+            pts.iter().map(|p| p.0).max()?,
+            pts.iter().map(|p| p.1).max()?,
+        ),
+    })
+}
+
+pub fn lib_symbol(node: &Node) -> LibSymbol {
     let power = node.child("power");
     let mut sym = LibSymbol {
         power: power.is_some(),
         power_local: power.and_then(|p| p.arg(0)) == Some("local"),
         unit_count: 1,
         pins: Vec::new(),
+        shapes: shape(node, 0, 0).into_iter().collect(),
     };
     for pin in node.children("pin") {
         sym.pins.extend(lib_pin(pin, 0, 0));
@@ -193,6 +280,7 @@ fn lib_symbol(node: &Node) -> LibSymbol {
     for sub in node.children("symbol") {
         let (unit, style) = parse_unit_suffix(sub.arg(0).unwrap_or(""));
         sym.unit_count = sym.unit_count.max(unit);
+        sym.shapes.extend(shape(sub, unit, style));
         for pin in sub.children("pin") {
             sym.pins.extend(lib_pin(pin, unit, style));
         }
@@ -219,6 +307,22 @@ fn symbol(node: &Node) -> Option<Symbol> {
         .children("property")
         .filter_map(|p| Some((p.arg(0)?.to_string(), p.arg(1)?.to_string())))
         .collect();
+    let texts = node
+        .children("property")
+        .filter(|p| !p.flag("hide") && !p.child("effects").is_some_and(|e| e.flag("hide")))
+        .filter_map(|p| {
+            let text = p.arg(1).filter(|t| !t.is_empty())?.to_string();
+            let justify = p.child("effects").and_then(|e| e.child("justify"));
+            Some(FieldText {
+                at: pt(p)?,
+                text,
+                angle: p.at()?.2.round() as i32,
+                justify: justify.map_or(0, |j| {
+                    i32::from(j.flag("left")) - i32::from(j.flag("right"))
+                }),
+            })
+        })
+        .collect();
     let yes = |name: &str, default: bool| node.value(name).map_or(default, |v| v == "yes");
     Some(Symbol {
         uuid: node.value("uuid").unwrap_or("").to_string(),
@@ -242,6 +346,7 @@ fn symbol(node: &Node) -> Option<Symbol> {
         on_board: yes("on_board", true),
         dnp: yes("dnp", false),
         instances,
+        texts,
     })
 }
 
@@ -261,6 +366,7 @@ pub fn parse_sheet(text: &str) -> Result<SheetFile, sexpr::ParseError> {
             .and_then(|t| t.value("title"))
             .unwrap_or("")
             .to_string(),
+        paper: root.value("paper").unwrap_or("A4").to_string(),
         ..Default::default()
     };
     if let Some(libs) = root.child("lib_symbols") {
@@ -289,6 +395,16 @@ pub fn parse_sheet(text: &str) -> Result<SheetFile, sexpr::ParseError> {
                     .unwrap_or_default();
                 for w in pts.windows(2) {
                     out.buses.push((w[0], w[1]));
+                }
+            }
+            Some("bus_entry") => {
+                if let (Some((x, y, _)), Some(size)) = (item.at(), item.child("size")) {
+                    let (w, h) = (
+                        size.arg_f64(0).unwrap_or(0.0),
+                        size.arg_f64(1).unwrap_or(0.0),
+                    );
+                    out.bus_entries
+                        .push(((to_iu(x), to_iu(y)), (to_iu(x + w), to_iu(y + h))));
                 }
             }
             Some("bus_alias") => {
@@ -320,6 +436,7 @@ pub fn parse_sheet(text: &str) -> Result<SheetFile, sexpr::ParseError> {
                         kind,
                         text: text.to_string(),
                         at,
+                        angle: item.at().map_or(0, |a| a.2.round() as i32),
                     });
                 }
             }
@@ -346,6 +463,8 @@ pub fn parse_sheet(text: &str) -> Result<SheetFile, sexpr::ParseError> {
                         .unwrap_or("")
                         .to_string(),
                     pins,
+                    at: pt(item).unwrap_or_default(),
+                    size: item.child("size").and_then(xy).unwrap_or_default(),
                 });
             }
             _ => {}
@@ -377,6 +496,7 @@ mod tests {
             on_board: true,
             dnp: false,
             instances: Vec::new(),
+            texts: Vec::new(),
         }
     }
 

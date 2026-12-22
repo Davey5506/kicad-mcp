@@ -13,13 +13,13 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any, Literal
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
 from kicad_mcp import _core
-from kicad_mcp.link import KiCadLink, Link
+from kicad_mcp.link import DesignInputs, KiCadLink, Link
 
 INSTRUCTIONS = """\
 Works with a running KiCad project: the live board in the PCB editor and the
@@ -40,6 +40,18 @@ change. Edits are not saved until `save_board` is called; ask the user first.
 After edits, `run_drc` checks the board with KiCad's own rules. `run_erc` checks
 the schematic and `export_fabrication` writes Gerbers, drill, placement, BOM and
 STEP files.
+
+Schematics are made and changed in their files, so KiCad need not be running.
+To draw one: `create_schematic` for a new project, `search_symbols` and
+`get_symbol` to pick parts and learn their pins, then one `edit_schematic` call
+with all parts and all nets together, because parts are placed by what they
+connect to. Leave positions out unless the user cares about them. Look at the
+result with `view_schematic`, check it with `run_erc` and fix what either shows.
+Give every net that matters a name, supply each power net from somewhere
+(power_flag=true where power enters through a connector) and mark unused pins
+with no_connect. Pass `project` for any project that is not open in KiCad. Work
+out component values and pinouts from datasheets, not from memory, and tell the
+user what you assumed.
 """
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
@@ -48,6 +60,7 @@ DELETE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHin
 WRITE_FILES = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 
 CHECK_TIMEOUT_S = 900
+PICTURE_WIDTH = 1500
 
 
 class Move(BaseModel):
@@ -61,6 +74,58 @@ class Move(BaseModel):
     rotation_deg: float | None = Field(None, description="New rotation in degrees, counterclockwise")
     rotate_by_deg: float | None = Field(None, description="Turn by this many degrees")
     side: Literal["top", "bottom"] | None = Field(None, description="Board side")
+
+
+class NewPart(BaseModel):
+    """A symbol to add."""
+
+    lib_id: str = Field(description="Library and symbol, such as Device:R, from search_symbols")
+    reference: str | None = Field(None, description="Such as R1. Needed to connect it in the same call; numbered automatically if left out")
+    value: str | None = Field(None, description="Such as 10k. Default: the symbol's own value")
+    footprint: str | None = Field(None, description="Such as Resistor_SMD:R_0603_1608Metric")
+    fields: dict[str, str] | None = Field(None, description="Other fields, such as MPN")
+    unit: int | None = Field(None, description="Only this unit of a multi-unit part. Default: all of them")
+    x_mm: float | None = Field(None, description="Position on the sheet. Default: placed next to what it connects to")
+    y_mm: float | None = Field(None, description="Position on the sheet, positive is down")
+    rotation_deg: Literal[0, 90, 180, 270] | None = Field(None, description="Counterclockwise")
+    mirror: Literal["x", "y"] | None = Field(None, description="y swaps left and right, x swaps top and bottom")
+    dnp: bool | None = Field(None, description="Do not populate")
+
+
+class PartUpdate(BaseModel):
+    """Changes to a part on the sheet. Leave out what should stay the same. A moved part keeps its connections."""
+
+    reference: str = Field(description="The part to change, such as R1")
+    new_reference: str | None = None
+    value: str | None = None
+    footprint: str | None = None
+    fields: dict[str, str] | None = None
+    dnp: bool | None = None
+    unit: int | None = Field(None, description="Which unit to move. Default: 1")
+    x_mm: float | None = None
+    y_mm: float | None = None
+    rotation_deg: Literal[0, 90, 180, 270] | None = None
+    mirror: Literal["x", "y"] | None = None
+
+
+class NetPins(BaseModel):
+    """Pins to join into one net."""
+
+    pins: list[str] = Field(description="Pins as part.number or part.name, such as R1.2 or U1.VOUT. A name covers every pin with it, such as U1.GND")
+    net: str | None = Field(None, description="Net name. Joins the net of that name if there is one. Left out: KiCad names it")
+    style: Literal["auto", "wire", "label", "global", "power"] = Field(
+        "auto",
+        description="auto: power symbols for names like GND or +3V3, else short wires, else labels. global: labels that reach other sheets",
+    )
+    power_flag: bool = Field(False, description="Add a PWR_FLAG, for a supply that enters through a connector or passive part")
+
+
+class Note(BaseModel):
+    """Text on the sheet."""
+
+    text: str
+    x_mm: float | None = None
+    y_mm: float | None = None
 
 
 class DesignCache:
@@ -82,6 +147,10 @@ class DesignCache:
             self._design = _core.read_design(**inputs.as_kwargs())
             self.last_error = None
             return self._design
+
+    def forget(self) -> None:
+        with self._lock:
+            self._design = None
 
     def get(self, refresh: bool = False) -> Any:
         if refresh or self._design is None:
@@ -280,9 +349,11 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
             raise ToolError(f"KiCad could not save the board: {exc}") from exc
         return {"summary": "Board saved."}
 
-    def run_cli(kind: str, **options: Any) -> dict[str, Any]:
+    def run_cli(
+        kind: str, project: str | None = None, on_done: Any = None, **options: Any
+    ) -> dict[str, Any]:
         try:
-            inputs = link.design_inputs()
+            inputs = DesignInputs(project_path=project) if project else link.design_inputs()
             cli = link.kicad_cli()
         except Exception as exc:
             raise ToolError(f"Could not reach KiCad: {exc}. Call `status` for help.") from exc
@@ -312,7 +383,7 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
             report_text = None
             if report and Path(report).is_file():
                 report_text = Path(report).read_text(encoding="utf-8", errors="replace")
-            return json.loads(
+            result = json.loads(
                 _core.finish_check(
                     prepared,
                     exit_code=proc.returncode,
@@ -321,6 +392,8 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
                     report_text=report_text,
                 )
             )
+            # The work folder is gone after this, so take files out of it now.
+            return on_done(result) if on_done else result
 
     @server.tool(title="Run DRC", annotations=READ_ONLY)
     async def run_drc(schematic_parity: bool = True) -> dict[str, Any]:
@@ -329,9 +402,10 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
         return await asyncio.to_thread(run_cli, "drc", schematic_parity=schematic_parity)
 
     @server.tool(title="Run ERC", annotations=READ_ONLY)
-    async def run_erc() -> dict[str, Any]:
-        """Run KiCad's electrical rules check on the saved schematic."""
-        return await asyncio.to_thread(run_cli, "erc")
+    async def run_erc(project: str | None = None) -> dict[str, Any]:
+        """Run KiCad's electrical rules check on the saved schematic. project: path of the
+        project if it is not the one open in KiCad."""
+        return await asyncio.to_thread(run_cli, "erc", project)
 
     @server.tool(title="Export fabrication files", annotations=WRITE_FILES)
     async def export_fabrication(
@@ -349,6 +423,115 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
             "summary": " ".join(r["summary"] for r in results),
             "results": results,
         }
+
+    def schematic(project: str | None = None) -> Any:
+        facts = link.collect()
+        where: dict[str, Any] = {"project_path": project}
+        if project is None:
+            where = {
+                "project_path": facts.project_path,
+                "project_name": facts.project_name,
+                "board_filename": facts.boards[0] if facts.boards else None,
+            }
+        return _core.Schematic(cli=link.kicad_cli(), kicad_version=facts.kicad_version, **where)
+
+    def ask(run: Any) -> dict[str, Any]:
+        try:
+            return json.loads(run())
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+
+    @server.tool(title="Search symbols", annotations=READ_ONLY)
+    def search_symbols(query: str, limit: int = 15, project: str | None = None) -> dict[str, Any]:
+        """Search the installed KiCad symbol libraries by name, keyword and description. Every
+        word must match. query: such as "ldo 3.3 sot-23", "STM32F103" or "resistor"."""
+        return ask(lambda: schematic(project).search(query, max(1, limit)))
+
+    @server.tool(title="Symbol details", annotations=READ_ONLY)
+    def get_symbol(lib_id: str, project: str | None = None) -> dict[str, Any]:
+        """Show a library symbol's pins by unit, with number, name, type and side, and its default
+        footprint and datasheet. Read this before connecting a part. lib_id: such as Device:R."""
+        return ask(lambda: schematic(project).symbol(lib_id))
+
+    @server.tool(title="Create schematic", annotations=WRITE_FILES)
+    def create_schematic(
+        name: str | None = None,
+        folder: str | None = None,
+        title: str | None = None,
+        paper: Literal["A5", "A4", "A3", "A2", "A1", "A0", "A", "B", "C", "D", "E"] = "A4",
+    ) -> dict[str, Any]:
+        """Start a KiCad project with an empty schematic in a new folder. Never replaces one.
+        folder: full path of the folder to make the project folder in; ask the user where they
+        keep projects. Without it, adds a schematic to the open project if that has none."""
+        return ask(lambda: schematic().create(name=name, folder=folder, title=title, paper=paper))
+
+    @server.tool(title="Read schematic", annotations=READ_ONLY)
+    def read_schematic(
+        project: str | None = None, sheet: str | None = None, references: list[str] | None = None
+    ) -> dict[str, Any]:
+        """Show what is on a saved schematic sheet: parts with position, rotation and the net of
+        every pin. project: its path, if not the one open in KiCad. sheet: file, name or path
+        such as /power/, by default the root. references: only these parts."""
+        return ask(lambda: schematic(project).read(sheet, references or []))
+
+    @server.tool(title="Edit schematic", annotations=DELETE)
+    def edit_schematic(
+        add: list[NewPart] | None = None,
+        connect: list[NetPins] | None = None,
+        no_connect: list[str] | None = None,
+        update: list[PartUpdate] | None = None,
+        disconnect: list[str] | None = None,
+        remove: list[str] | None = None,
+        notes: list[Note] | None = None,
+        project: str | None = None,
+        sheet: str | None = None,
+        dry_run: bool = False,
+        saved_in_kicad: bool = False,
+    ) -> dict[str, Any]:
+        """Draw on a schematic sheet: add parts, join pins, change or remove parts. It all happens
+        in one step or not at all, and is refused if it would short nets or change connections
+        that were not asked for. Works on the saved file.
+
+        add: parts to place. connect: nets to draw. no_connect: unused pins, or a part's reference
+        alone for all its free pins. disconnect: pins to take off their net. remove: references.
+        project: path from create_schematic, if not the project open in KiCad. sheet: file, name
+        or path such as /power/, by default the root. saved_in_kicad: set only after the user has
+        saved the schematic in KiCad's open Schematic Editor; they must then use File > Revert.
+        """
+        request: dict[str, Any] = {"sheet": sheet}
+        for key, models in (("add", add), ("connect", connect), ("update", update), ("notes", notes)):
+            request[key] = [m.model_dump(exclude_none=True) for m in models or []]
+        for key, names in (("no_connect", no_connect), ("disconnect", disconnect), ("remove", remove)):
+            request[key] = names or []
+        result = ask(lambda: schematic(project).edit(json.dumps(request), dry_run, saved_in_kicad))
+        if not dry_run:
+            cache.forget()
+        return result
+
+    @server.tool(title="Undo schematic edit", annotations=DELETE)
+    def undo_schematic_edit(project: str | None = None, saved_in_kicad: bool = False) -> dict[str, Any]:
+        """Take back the last edit_schematic, or the one before if called again. Refused if the
+        sheet was saved in KiCad since."""
+        result = ask(lambda: schematic(project).undo(saved_in_kicad))
+        cache.forget()
+        return result
+
+    @server.tool(title="View schematic", annotations=READ_ONLY, structured_output=False)
+    async def view_schematic(project: str | None = None, sheet: str | None = None) -> Image:
+        """See a picture of a saved schematic sheet, drawn by KiCad. Use it after editing to check
+        the layout. sheet: file, name or path such as /power/, by default the root."""
+
+        def picture(result: dict[str, Any]) -> bytes:
+            if not result["passed"]:
+                raise ToolError(f"{result['summary']} {result.get('log', '')}")
+            try:
+                svg = Path(result["output"]).read_text(encoding="utf-8")
+                return _core.svg_to_png(svg, PICTURE_WIDTH)
+            except (OSError, ValueError) as exc:
+                raise ToolError(str(exc)) from exc
+
+        data = await asyncio.to_thread(run_cli, "svg", project, picture, sheet=sheet)
+        return Image(data=data, format="png")
 
     return server
 

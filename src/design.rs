@@ -259,7 +259,9 @@ pub fn build(netlist: Option<Netlist>, board: Board) -> Design {
                 }
             }
             let connected = on_board.keys().filter(|k| !k.is_empty()).count();
-            if net.nodes.len() > 1 && (connected > 1 || on_board.contains_key("")) {
+            // KiCad gives each pad of an unconnected stack its own net on the board.
+            let stack = on_board.keys().all(|k| k.starts_with("unconnected-("));
+            if net.nodes.len() > 1 && !stack && (connected > 1 || on_board.contains_key("")) {
                 let detail: Vec<String> = on_board
                     .iter()
                     .map(|(b, pads)| {

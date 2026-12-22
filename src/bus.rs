@@ -13,7 +13,13 @@ pub struct Member {
 
 /// True when `text` uses bus syntax.
 pub fn is_bus(text: &str) -> bool {
-    parse_vector(text).is_some() || (text.contains('{') && text.ends_with('}'))
+    parse_vector(text).is_some() || (text.ends_with('}') && group_start(text).is_some())
+}
+
+/// Where a group's `{` is. In `~{RST}`, `_{X}` and `^{X}` the brace is text formatting.
+fn group_start(text: &str) -> Option<usize> {
+    let b = text.as_bytes();
+    (0..b.len()).find(|&i| b[i] == b'{' && !(i > 0 && matches!(b[i - 1], b'~' | b'_' | b'^')))
 }
 
 /// `PREFIX[a..b]` into (PREFIX, a, b).
@@ -47,13 +53,13 @@ pub fn members(text: &str, aliases: &HashMap<String, Vec<String>>) -> Vec<Member
             })
             .collect();
     }
-    let (Some(open), true) = (text.find('{'), text.ends_with('}')) else {
+    let (Some(open), true) = (group_start(text), text.ends_with('}')) else {
         return Vec::new();
     };
     let prefix = &text[..open];
     let inner = &text[open + 1..text.len() - 1];
     let mut bases: Vec<String> = Vec::new();
-    for part in inner.split_whitespace() {
+    for part in inner.split([' ', ',']).filter(|p| !p.is_empty()) {
         if let Some(alias) = aliases.get(part) {
             for m in alias {
                 expand_base(m, &mut bases);
@@ -111,11 +117,14 @@ mod tests {
                 name: "J1.D_P".into()
             }
         );
+        assert_eq!(members("UART{TX, RX}", &HashMap::new())[0].name, "UART.TX");
         let m = members("{SDA SCL D[0..1]}", &aliases);
         assert_eq!(
             m.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
             ["SDA", "SCL", "D0", "D1"]
         );
+        assert!(!is_bus("I2C_~{RST}") && !is_bus("~{CS}") && is_bus("~{X}{A ~{B}}"));
+        assert_eq!(members("{A ~{B}}", &HashMap::new())[1].name, "~{B}");
         assert!(is_bus("{A B}") && is_bus("X[0..3]") && !is_bus("PLAIN") && !is_bus("A[0]"));
     }
 }

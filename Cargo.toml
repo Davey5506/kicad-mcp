@@ -13,4 +13,6 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 pyo3 = { version = "0.30", features = ["abi3-py310"] }
+resvg = { version = "0.51.0", default-features = false }
 serde_json = "1"
+uuid = { version = "1.29.3", features = ["v4"] }

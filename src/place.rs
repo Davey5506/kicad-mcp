@@ -1,0 +1,542 @@
+//! Chooses where new schematic symbols go, how they are turned and where
+//! their reference and value are written.
+
+use crate::scene::{
+    bounds, shape_at, text_rect, Dir, Pin, Rect, Turn, DOWN, GRID, LEFT, RIGHT, UP,
+};
+use crate::schematic::{LibSymbol, Pt};
+
+/// Symbols sit on this grid so their pins meet KiCad's default one.
+const STEP: i64 = 2 * GRID;
+/// Parts with more pins than this stay in the middle of their own block.
+const SMALL: usize = 4;
+/// Drawings such as op-amps read best the way the library draws them.
+const MIRRORED: i64 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Caption {
+    pub at: Pt,
+    /// -1 right, 0 centred, 1 left justified, as seen on the sheet.
+    pub justify: i32,
+    pub rect: Rect,
+}
+
+fn caption(at: Pt, justify: i32, text: &str) -> Caption {
+    let rect = match justify {
+        0 => text_rect(at, text, RIGHT, true),
+        1 => text_rect(at, text, RIGHT, false),
+        _ => text_rect(at, text, LEFT, false),
+    };
+    Caption { at, justify, rect }
+}
+
+/// Puts the reference and value on a side of the body that has no pins.
+pub fn captions(body: Rect, pins: &[Pin], reference: &str, value: &str) -> [Caption; 2] {
+    let busy = |d: Dir| pins.iter().any(|p| p.out == d && !p.hidden);
+    // Some units, such as an op-amp's supply pins, have no body: clear the pin names.
+    let body = if body.width() < GRID {
+        Rect {
+            l: body.l - 2 * GRID,
+            r: body.r + 2 * GRID,
+            ..body
+        }
+    } else {
+        body
+    };
+    let (cx, cy) = body.center();
+    let gap = GRID * 3 / 4;
+    let beside = |x: i64, j: i32| {
+        [
+            caption((x, cy - GRID), j, reference),
+            caption((x, cy + GRID), j, value),
+        ]
+    };
+    if !busy(UP) && !busy(DOWN) && body.height() <= 5 * GRID {
+        [
+            caption((cx, body.t - 2 * gap), 0, reference),
+            caption((cx, body.b + 2 * gap), 0, value),
+        ]
+    } else if !busy(RIGHT) {
+        beside(body.r + gap, 1)
+    } else if !busy(LEFT) {
+        beside(body.l - gap, -1)
+    } else if !busy(UP) {
+        [
+            caption((body.l, body.t - 7 * GRID / 2), 1, reference),
+            caption((body.l, body.t - 3 * GRID / 2), 1, value),
+        ]
+    } else if !busy(DOWN) {
+        [
+            caption((body.l, body.b + 3 * GRID / 2), 1, reference),
+            caption((body.l, body.b + 7 * GRID / 2), 1, value),
+        ]
+    } else {
+        // Pins all round: use the corner past the last pin on the top edge.
+        let x = pins
+            .iter()
+            .filter(|p| p.out == UP)
+            .map(|p| p.at.0)
+            .max()
+            .unwrap_or(cx)
+            + 2 * GRID;
+        [
+            caption((x, body.t - 7 * GRID / 2), 1, reference),
+            caption((x, body.t - 3 * GRID / 2), 1, value),
+        ]
+    }
+}
+
+/// One unit of a symbol to place.
+pub struct Want<'a> {
+    pub lib: &'a LibSymbol,
+    pub unit: u32,
+    pub reference: String,
+    pub value: String,
+    /// The net each pin will join, in the order of the unit's pins.
+    pub nets: Vec<Option<usize>>,
+    pub at: Option<Pt>,
+    pub turn: Option<Turn>,
+}
+
+/// A net as placement sees it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Net {
+    /// Drawn with power symbols, which point this way. Such nets do not pull parts together.
+    pub power: Option<Dir>,
+}
+
+/// A symbol with a position, new or already on the sheet.
+pub struct Spot {
+    /// Body, pins and texts.
+    pub bodies: Vec<Rect>,
+    /// Each pin's net, position and the way a wire leaves it.
+    pub pins: Vec<(Option<usize>, Pt, Dir)>,
+}
+
+pub struct Placer {
+    spots: Vec<Spot>,
+    nets: Vec<Net>,
+    /// Page area for new content.
+    page: Rect,
+}
+
+fn manhattan(a: Pt, b: Pt) -> i64 {
+    (a.0 - b.0).abs() + (a.1 - b.1).abs()
+}
+
+fn snap(p: Pt, step: i64) -> Pt {
+    (
+        (p.0 + step / 2).div_euclid(step) * step,
+        (p.1 + step / 2).div_euclid(step) * step,
+    )
+}
+
+/// Room in front of a pin for its label, power symbol or wire.
+fn lane(at: Pt, out: Dir) -> Rect {
+    let far = (at.0 + out.0 * 6 * GRID, at.1 + out.1 * 6 * GRID);
+    let r = Rect::of(at, far);
+    if out.0 != 0 {
+        Rect {
+            t: r.t - GRID / 2,
+            b: r.b + GRID / 2,
+            ..r
+        }
+    } else {
+        Rect {
+            l: r.l - GRID / 2,
+            r: r.r + GRID / 2,
+            ..r
+        }
+    }
+}
+
+struct Pose {
+    at: Pt,
+    turn: Turn,
+    bodies: Vec<Rect>,
+    pins: Vec<(Option<usize>, Pt, Dir)>,
+}
+
+fn pose(w: &Want, turn: Turn) -> Pose {
+    let (pins, body) = shape_at(w.lib, w.unit, 1, (0, 0), turn);
+    let extent = pins.iter().fold(body, |r, p| r.with(p.at));
+    let mut bodies = vec![extent];
+    bodies.extend(captions(body, &pins, &w.reference, &w.value).map(|c| c.rect));
+    Pose {
+        at: (0, 0),
+        turn,
+        bodies,
+        pins: pins
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (w.nets.get(i).copied().flatten(), p.at, p.out))
+            .collect(),
+    }
+}
+
+impl Pose {
+    fn moved(&self, by: Pt) -> Pose {
+        Pose {
+            at: by,
+            turn: self.turn,
+            bodies: self.bodies.iter().map(|r| r.shift(by)).collect(),
+            pins: self
+                .pins
+                .iter()
+                .map(|(n, p, d)| (*n, (p.0 + by.0, p.1 + by.1), *d))
+                .collect(),
+        }
+    }
+}
+
+impl Placer {
+    /// `existing` is what the sheet already holds.
+    pub fn new(existing: Vec<Spot>, nets: Vec<Net>, page: Rect) -> Placer {
+        Placer {
+            spots: existing,
+            nets,
+            page,
+        }
+    }
+
+    fn signal(&self, net: Option<usize>) -> Option<usize> {
+        net.filter(|&n| self.nets[n].power.is_none())
+    }
+
+    fn poses(&self, w: &Want) -> Vec<Pose> {
+        if let Some(t) = w.turn {
+            return vec![pose(w, t)];
+        }
+        let plain = Turn::default();
+        let mirrored = Turn {
+            mirror_y: true,
+            ..plain
+        };
+        let first = pose(w, plain);
+        let one_sided = first.pins.windows(2).all(|p| p[0].2 == p[1].2);
+        let turns: Vec<Turn> = if one_sided && first.pins.len() > 1 {
+            vec![plain, mirrored]
+        } else if first.pins.len() <= 2 {
+            [0, 90, 180, 270]
+                .into_iter()
+                .map(|angle| Turn { angle, ..plain })
+                .collect()
+        } else if first.pins.len() <= SMALL {
+            vec![plain, mirrored]
+        } else {
+            vec![plain]
+        };
+        turns.into_iter().map(|t| pose(w, t)).collect()
+    }
+
+    /// How badly the pins point the wrong way for the power symbols they get.
+    fn power_cost(&self, p: &Pose) -> i64 {
+        p.pins
+            .iter()
+            .filter_map(|(n, _, out)| Some((self.nets[(*n)?].power?, *out)))
+            .map(|(want, out)| match (want.0 + out.0, want.1 + out.1) {
+                _ if want == out => 0,
+                (0, 0) => 12,
+                _ => 5,
+            })
+            .sum()
+    }
+
+    /// None when the pose lands on something.
+    fn cost(&self, p: &Pose) -> Option<i64> {
+        let room = GRID;
+        let near: Vec<&Spot> = {
+            let all = bounds(p.bodies.iter().copied())?.grow(12 * GRID);
+            self.spots
+                .iter()
+                .filter(|s| s.bodies.iter().any(|b| b.hits(all)))
+                .collect()
+        };
+        for s in &near {
+            for a in &s.bodies {
+                if p.bodies.iter().any(|b| b.grow(room).hits(*a)) {
+                    return None;
+                }
+            }
+        }
+        let mut cost = self.power_cost(p);
+        if p.turn.mirror_y && p.pins.len() > 2 {
+            cost += MIRRORED;
+        }
+        // Keep the lanes in front of connected pins open, except towards a pin of the same net.
+        for s in &near {
+            for (n, at, out) in s.pins.iter().filter(|x| x.0.is_some()) {
+                let l = lane(*at, *out);
+                let mate = p
+                    .pins
+                    .iter()
+                    .any(|(m, q, _)| m == n && self.signal(*n).is_some() && l.contains(*q));
+                if !mate && p.bodies.iter().any(|b| b.hits(l)) {
+                    cost += 10;
+                }
+            }
+            for (n, at, out) in p.pins.iter().filter(|x| x.0.is_some()) {
+                let l = lane(*at, *out);
+                let mate = s
+                    .pins
+                    .iter()
+                    .any(|(m, q, _)| m == n && self.signal(*n).is_some() && l.contains(*q));
+                if !mate && s.bodies.iter().any(|b| b.hits(l)) {
+                    cost += 10;
+                }
+            }
+        }
+        for (n, at, out) in &p.pins {
+            let Some(n) = self.signal(*n) else { continue };
+            let best = self
+                .spots
+                .iter()
+                .flat_map(|s| &s.pins)
+                .filter(|x| x.0 == Some(n))
+                .map(|(_, q, qout)| {
+                    let mut c = manhattan(*at, *q) / GRID;
+                    if at.0 != q.0 && at.1 != q.1 {
+                        c += 3;
+                    }
+                    let towards = |from: Pt, d: Dir, to: Pt| {
+                        (to.0 - from.0) * d.0 + (to.1 - from.1) * d.1 > 0
+                    };
+                    if !towards(*at, *out, *q) {
+                        c += 4;
+                    }
+                    if !towards(*q, *qout, *at) {
+                        c += 4;
+                    }
+                    c
+                })
+                .min();
+            cost += best.unwrap_or(0);
+        }
+        Some(cost)
+    }
+
+    fn take(&mut self, p: &Pose) {
+        self.spots.push(Spot {
+            bodies: p.bodies.clone(),
+            pins: p.pins.clone(),
+        });
+    }
+
+    fn extent(&self) -> Option<Rect> {
+        bounds(self.spots.iter().flat_map(|s| s.bodies.iter().copied()))
+    }
+
+    /// The best spot next to the parts this one connects to.
+    fn beside(&self, w: &Want) -> Option<Pose> {
+        // Look close by first, then wider and coarser.
+        self.around(w, 1..=9, 7, 1)
+            .or_else(|| self.around(w, -14..=22, 24, 2))
+    }
+
+    fn around(
+        &self,
+        w: &Want,
+        ahead: std::ops::RangeInclusive<i64>,
+        aside: i64,
+        step: usize,
+    ) -> Option<Pose> {
+        let mut best: Option<(i64, Pose)> = None;
+        for p in self.poses(w) {
+            for (n, own, _) in &p.pins {
+                let Some(n) = self.signal(*n) else { continue };
+                let mates = self
+                    .spots
+                    .iter()
+                    .flat_map(|s| &s.pins)
+                    .filter(|x| x.0 == Some(n))
+                    .take(16);
+                for (_, q, out) in mates {
+                    for k in ahead.clone().step_by(step) {
+                        for j in (-aside..=aside).step_by(step) {
+                            let target = (
+                                q.0 + out.0 * k * STEP + out.1 * j * STEP,
+                                q.1 + out.1 * k * STEP + out.0 * j * STEP,
+                            );
+                            let by = snap((target.0 - own.0, target.1 - own.1), GRID);
+                            let m = p.moved(by);
+                            let Some(c) = self.cost(&m) else { continue };
+                            if best.as_ref().is_none_or(|b| c < b.0) {
+                                best = Some((c, m));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        best.map(|b| b.1)
+    }
+
+    /// The first free spot in a new block, left to right and then down.
+    fn apart(&self, w: &Want, shelf: Option<Rect>) -> Pose {
+        let mut poses = self.poses(w);
+        poses.sort_by_key(|p| self.power_cost(p));
+        let p = poses.swap_remove(0);
+        let size = bounds(p.bodies.iter().copied()).unwrap_or(Rect::at((0, 0)));
+        let margin = 5 * GRID;
+        let start = match (shelf, self.extent()) {
+            // Continue the row of power-only parts.
+            (Some(s), _) => (s.l - size.l, s.t - size.t),
+            (None, None) => {
+                let (cx, cy) = self.page.center();
+                return p.moved(snap((cx - size.center().0, cy - size.center().1), STEP));
+            }
+            (None, Some(e)) => (e.r + 12 * GRID - size.l, e.t - size.t),
+        };
+        let mut at = snap(start, STEP);
+        loop {
+            let m = p.moved(at);
+            let r = bounds(m.bodies.iter().copied())
+                .unwrap_or(size)
+                .grow(margin);
+            let clear = self
+                .spots
+                .iter()
+                .all(|s| s.bodies.iter().all(|b| !b.hits(r)));
+            if clear && (r.r <= self.page.r || r.width() > self.page.width()) {
+                return m;
+            }
+            at.0 += STEP;
+            if at.0 + size.r > self.page.r.max(self.page.l + size.width() + 2 * margin) {
+                at.0 = snap((self.page.l - size.l + margin, 0), STEP).0;
+                at.1 += 4 * STEP;
+            }
+        }
+    }
+
+    /// Places every symbol. The result is in the order of `wants`.
+    pub fn arrange(&mut self, wants: &[Want]) -> Vec<(Pt, Turn)> {
+        let mut out: Vec<Option<(Pt, Turn)>> = vec![None; wants.len()];
+        for (i, w) in wants.iter().enumerate() {
+            if let Some(at) = w.at {
+                let best = self
+                    .poses(w)
+                    .into_iter()
+                    .map(|p| p.moved(at))
+                    .next()
+                    .unwrap_or_else(|| pose(w, Turn::default()).moved(at));
+                self.take(&best);
+                out[i] = Some((best.at, best.turn));
+            }
+        }
+        let signals = |w: &Want| w.nets.iter().filter(|n| self.signal(**n).is_some()).count();
+        let mut counts: Vec<usize> = wants.iter().map(signals).collect();
+        // Parts on power nets only, such as decoupling capacitors, go last in a row.
+        for (i, w) in wants.iter().enumerate() {
+            if counts[i] == 0 && w.nets.len() > SMALL {
+                counts[i] = 1;
+            }
+        }
+        loop {
+            // The part with the most connections to what is placed comes next.
+            let next = (0..wants.len())
+                .filter(|&i| out[i].is_none() && counts[i] > 0)
+                .map(|i| {
+                    let links = wants[i]
+                        .nets
+                        .iter()
+                        .filter_map(|n| self.signal(*n))
+                        .filter(|n| {
+                            self.spots
+                                .iter()
+                                .any(|s| s.pins.iter().any(|p| p.0 == Some(*n)))
+                        })
+                        .count();
+                    (links.min(3), wants[i].nets.len(), std::cmp::Reverse(i))
+                })
+                .max();
+            let Some((links, _, std::cmp::Reverse(i))) = next else {
+                break;
+            };
+            let w = &wants[i];
+            let p = (links > 0)
+                .then(|| self.beside(w))
+                .flatten()
+                .unwrap_or_else(|| self.apart(w, None));
+            self.take(&p);
+            out[i] = Some((p.at, p.turn));
+        }
+        let shelf = self.extent().map(|e| Rect {
+            t: e.b + 9 * GRID,
+            ..e
+        });
+        for (i, w) in wants.iter().enumerate() {
+            if out[i].is_none() {
+                let p = self.apart(w, shelf);
+                self.take(&p);
+                out[i] = Some((p.at, p.turn));
+            }
+        }
+        out.into_iter().flatten().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schematic::lib_symbol;
+    use crate::sexpr::parse;
+
+    fn resistor() -> LibSymbol {
+        lib_symbol(
+            &parse(
+                r#"(symbol "R" (symbol "R_0_1" (rectangle (start -1.016 -2.54) (end 1.016 2.54)))
+                (symbol "R_1_1" (pin passive line (at 0 3.81 270) (length 1.27) (name "") (number "1"))
+                (pin passive line (at 0 -3.81 90) (length 1.27) (name "") (number "2"))))"#,
+            )
+            .unwrap(),
+        )
+    }
+
+    fn want(lib: &LibSymbol, nets: [usize; 2]) -> Want<'_> {
+        Want {
+            lib,
+            unit: 1,
+            reference: "R1".into(),
+            value: "10k".into(),
+            nets: nets.into_iter().map(Some).collect(),
+            at: None,
+            turn: None,
+        }
+    }
+
+    #[test]
+    fn a_divider_lines_up_with_power_up_and_ground_down() {
+        let r = resistor();
+        let nets = vec![
+            Net { power: Some(UP) },
+            Net::default(),
+            Net { power: Some(DOWN) },
+        ];
+        let page = Rect::of((0, 0), (2_970_000, 2_100_000));
+        let mut p = Placer::new(Vec::new(), nets, page);
+        let out = p.arrange(&[want(&r, [0, 1]), want(&r, [1, 2])]);
+        assert_eq!(out[0].0 .0, out[1].0 .0, "same column: {out:?}");
+        assert!(out[1].0 .1 > out[0].0 .1, "ground side below: {out:?}");
+        assert_eq!((out[0].1.angle, out[1].1.angle), (0, 0));
+    }
+
+    #[test]
+    fn captions_keep_clear_of_pins() {
+        let r = resistor();
+        let (pins, body) = shape_at(&r, 1, 1, (0, 0), Turn::default());
+        let c = captions(body, &pins, "R1", "10k");
+        assert!(c[0].at.0 > body.r && c[0].justify == 1);
+        let (pins, body) = shape_at(
+            &r,
+            1,
+            1,
+            (0, 0),
+            Turn {
+                angle: 90,
+                ..Default::default()
+            },
+        );
+        let c = captions(body, &pins, "R1", "10k");
+        assert!(c[0].at.1 < body.t && c[1].at.1 > body.b && c[0].justify == 0);
+    }
+}

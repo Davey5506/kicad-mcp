@@ -11,7 +11,9 @@ use crate::project::{self, Inputs};
 /// How many violations a report lists in full.
 const LIST_LIMIT: usize = 100;
 
-pub const KINDS: &[&str] = &["drc", "erc", "gerbers", "drill", "pos", "bom", "step"];
+pub const KINDS: &[&str] = &[
+    "drc", "erc", "gerbers", "drill", "pos", "bom", "step", "svg",
+];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Prepared {
@@ -125,6 +127,8 @@ pub struct Request {
     pub output_dir: Option<String>,
     pub schematic_parity: bool,
     pub cli: String,
+    /// The schematic sheet to draw, for `svg`.
+    pub sheet: Option<String>,
 }
 
 /// Works out the kicad-cli command for a request, staging the board first.
@@ -174,7 +178,7 @@ pub fn prepare(req: &Request) -> Result<Prepared, String> {
             None => Ok(dir.join(name)),
         }
     };
-    if req.inputs.board_text.is_none() && !matches!(kind, "erc" | "bom") {
+    if req.inputs.board_text.is_none() && !matches!(kind, "erc" | "bom" | "svg") {
         notes.push("Checked the saved board file, not the live board.".into());
     }
     let (report, output) = match kind {
@@ -311,6 +315,23 @@ pub fn prepare(req: &Request) -> Result<Prepared, String> {
             argv.extend([s(&o), s(&sch)]);
             (None, Some(o))
         }
+        "svg" => {
+            let sch = schematic()?;
+            let o = req.work_dir.join("svg");
+            argv.extend(
+                [
+                    "sch",
+                    "export",
+                    "svg",
+                    "--exclude-drawing-sheet",
+                    "--no-background-color",
+                    "--output",
+                ]
+                .map(String::from),
+            );
+            argv.extend([s(&o), s(&sch)]);
+            (None, Some(o.join(plot_name(&sch, req.sheet.as_deref())?)))
+        }
         _ => unreachable!(),
     };
     // kicad-cli does not always make the folders it writes into.
@@ -332,6 +353,22 @@ pub fn prepare(req: &Request) -> Result<Prepared, String> {
         output,
         notes,
     })
+}
+
+/// The file KiCad plots a sheet to: the root's name, then the sheet names below it.
+fn plot_name(root: &Path, sheet: Option<&str>) -> Result<String, String> {
+    let project = crate::netlist::load(root)?;
+    let (_, paths) = crate::draw::find_sheet(&project, sheet)?;
+    let mut name = root
+        .file_stem()
+        .map(|x| x.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if let Some((_, _, readable)) = project.sheets().find(|x| x.1 == paths[0]) {
+        for part in readable.split('/').filter(|p| !p.is_empty()) {
+            name = format!("{name}-{part}");
+        }
+    }
+    Ok(format!("{name}.svg"))
 }
 
 fn item_text(v: &Value) -> Value {
@@ -565,6 +602,7 @@ mod tests {
             output_dir: None,
             schematic_parity: true,
             cli: "kicad-cli".into(),
+            sheet: None,
         }
     }
 

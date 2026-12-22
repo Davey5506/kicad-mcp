@@ -1,6 +1,7 @@
 //! A small parser for KiCad's s-expression file format.
 
 use std::fmt;
+use std::ops::Range;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Node {
@@ -39,6 +40,92 @@ pub fn parse(text: &str) -> Result<Node, ParseError> {
         return Err(p.err("trailing text after the top-level expression"));
     }
     Ok(node)
+}
+
+/// Byte ranges of the items inside the list whose `(` is at `open`, the head
+/// atom included. Used to change a file in place and leave the rest as it is.
+pub fn item_spans(text: &str, open: usize) -> Result<Vec<Range<usize>>, ParseError> {
+    let s = text.as_bytes();
+    let err = |offset: usize, message: &str| ParseError {
+        offset,
+        message: message.to_string(),
+    };
+    if s.get(open) != Some(&b'(') {
+        return Err(err(open, "expected a list"));
+    }
+    let mut out = Vec::new();
+    let mut i = open + 1;
+    let mut depth = 0usize;
+    let mut start = 0;
+    while let Some(&c) = s.get(i) {
+        match c {
+            b'(' => {
+                if depth == 0 {
+                    start = i;
+                }
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                if depth == 0 {
+                    return Ok(out);
+                }
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    out.push(start..i);
+                }
+            }
+            b'"' => {
+                let from = i;
+                i += 1;
+                loop {
+                    match s.get(i) {
+                        Some(b'\\') => i += 2,
+                        Some(b'"') => break,
+                        Some(_) => i += 1,
+                        None => return Err(err(from, "unterminated string")),
+                    }
+                }
+                i += 1;
+                if depth == 0 {
+                    out.push(from..i);
+                }
+            }
+            c if c.is_ascii_whitespace() => i += 1,
+            _ => {
+                let from = i;
+                while s
+                    .get(i)
+                    .is_some_and(|c| !c.is_ascii_whitespace() && !matches!(c, b'(' | b')' | b'"'))
+                {
+                    i += 1;
+                }
+                if depth == 0 {
+                    out.push(from..i);
+                }
+            }
+        }
+    }
+    Err(err(open, "unbalanced '('"))
+}
+
+/// Writes text as a quoted KiCad string.
+pub fn quote(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 struct Parser<'a> {
@@ -225,6 +312,24 @@ mod tests {
         assert!(parse("(a (b)").is_err());
         assert!(parse("(a))").is_err());
         assert!(parse("(a \"open)").is_err());
+    }
+
+    #[test]
+    fn spans_cover_items_and_skip_brackets_in_strings() {
+        let text = r#" (a "x)(\"" (b (c 1)) d)"#;
+        let items: Vec<&str> = item_spans(text, 1)
+            .unwrap()
+            .into_iter()
+            .map(|r| &text[r])
+            .collect();
+        assert_eq!(items, ["a", r#""x)(\"""#, "(b (c 1))", "d"]);
+        assert!(item_spans("(a (b)", 0).is_err());
+    }
+
+    #[test]
+    fn quoting_round_trips() {
+        let text = "a \"b\" \\ c\nd";
+        assert_eq!(parse(&quote(text)).unwrap(), Node::Atom(text.into()));
     }
 
     #[test]

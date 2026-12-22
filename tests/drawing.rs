@@ -1,0 +1,256 @@
+//! Draws schematics in a scratch project with the small libraries in
+//! `fixtures/drawing`, then reads the files back and compares the nets.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
+
+use kicad_core::{netlist, project::Inputs, schtools::Context, symlib::Machine};
+use serde_json::{json, Value};
+
+struct Bench {
+    dir: PathBuf,
+    ctx: Context,
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+type Nets = BTreeMap<String, BTreeSet<String>>;
+
+impl Bench {
+    fn new(name: &str) -> Bench {
+        let dir = std::env::temp_dir().join(format!("kicad-drawing-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let context = |path: Option<String>| Context {
+            machine: Machine {
+                os: std::env::consts::OS.into(),
+                env: HashMap::new(),
+                cli: None,
+                version: Some((10, 0)),
+            },
+            inputs: Inputs {
+                project_path: path,
+                ..Default::default()
+            },
+        };
+        let made = context(None)
+            .create(Some("t"), dir.to_str(), None, "A4")
+            .unwrap();
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/drawing");
+        for f in ["parts.kicad_sym", "power.kicad_sym", "sym-lib-table"] {
+            std::fs::copy(fixtures.join(f), dir.join("t").join(f)).unwrap();
+        }
+        let ctx = context(made["project"].as_str().map(String::from));
+        Bench { dir, ctx }
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.dir.join("t").join(name)
+    }
+
+    fn edit(&self, request: Value) -> Result<Value, String> {
+        self.ctx.edit(&request, false, false)
+    }
+
+    fn nets(&self) -> Nets {
+        let n = netlist::build(&netlist::load(&self.file("t.kicad_sch")).unwrap());
+        assert_eq!(n.issues, Vec::<String>::new());
+        n.nets
+            .iter()
+            .map(|x| {
+                let pins = x.nodes.iter().map(|p| format!("{}.{}", p.reference, p.pin));
+                (x.name.clone(), pins.collect())
+            })
+            .collect()
+    }
+
+    fn supply(&self) {
+        self.edit(json!({
+            "add": [
+                {"lib_id": "parts:Reg", "reference": "U1"},
+                {"lib_id": "parts:C", "reference": "C1", "value": "1u"},
+                {"lib_id": "parts:C", "reference": "C2", "value": "1u"},
+                {"lib_id": "parts:R", "reference": "R1", "value": "10k"}
+            ],
+            "connect": [
+                {"net": "VIN", "pins": ["U1.VIN", "C1.1", "R1.1"]},
+                {"pins": ["U1.EN", "R1.2"]},
+                {"net": "+3V3", "pins": ["U1.VOUT", "C2.1"]},
+                {"net": "GND", "pins": ["U1.GND", "C1.2", "C2.2"], "power_flag": true}
+            ]
+        }))
+        .unwrap();
+    }
+}
+
+fn set(pins: &[&str]) -> BTreeSet<String> {
+    pins.iter().map(|s| s.to_string()).collect()
+}
+
+fn groups(n: &Nets) -> BTreeSet<BTreeSet<String>> {
+    n.values().cloned().collect()
+}
+
+#[test]
+fn draws_a_circuit_as_asked() {
+    let b = Bench::new("draw");
+    b.supply();
+    let n = b.nets();
+    assert_eq!(n["/VIN"], set(&["U1.1", "C1.1", "R1.1"]));
+    assert_eq!(n["+3V3"], set(&["U1.3", "C2.1"]));
+    assert_eq!(n["GND"], set(&["U1.2", "C1.2", "C2.2"]));
+    assert!(groups(&n).contains(&set(&["U1.4", "R1.2"])));
+    assert_eq!(n.len(), 4);
+}
+
+#[test]
+fn refuses_shorts_and_unknown_things_without_writing() {
+    let b = Bench::new("short");
+    b.supply();
+    let before = std::fs::read(b.file("t.kicad_sch")).unwrap();
+    for (request, want) in [
+        (json!({"connect": [{"pins": ["C1.1", "C1.2"]}]}), "GND"),
+        (json!({"connect": [{"pins": ["U1.NOPE", "C1.2"]}]}), "NOPE"),
+        (json!({"add": [{"lib_id": "parts:Nothing"}]}), "Nothing"),
+        (json!({"remove": ["R9"]}), "R9"),
+        (json!({"no_connect": ["U1.EN"]}), "U1.4"),
+    ] {
+        let e = b.edit(request.clone()).unwrap_err();
+        assert!(e.contains(want), "{request}: {e}");
+    }
+    assert_eq!(std::fs::read(b.file("t.kicad_sch")).unwrap(), before);
+}
+
+#[test]
+fn moving_a_part_keeps_its_nets() {
+    let b = Bench::new("move");
+    b.supply();
+    let before = groups(&b.nets());
+    for (x, y, turn) in [(200.0, 50.0, 90), (60.0, 150.0, 180)] {
+        b.edit(json!({"update": [
+            {"reference": "U1", "x_mm": x, "y_mm": y},
+            {"reference": "R1", "rotation_deg": turn}
+        ]}))
+        .unwrap();
+        assert_eq!(groups(&b.nets()), before);
+    }
+}
+
+#[test]
+fn removing_and_disconnecting_leave_the_rest_alone() {
+    let b = Bench::new("remove");
+    b.supply();
+    b.edit(json!({"disconnect": ["C1.2"]})).unwrap();
+    let n = b.nets();
+    assert_eq!(n["GND"], set(&["U1.2", "C2.2"]));
+    assert!(groups(&n).contains(&set(&["C1.2"])));
+    b.edit(json!({"remove": ["R1"]})).unwrap();
+    let n = b.nets();
+    assert_eq!(n["/VIN"], set(&["U1.1", "C1.1"]));
+    assert!(groups(&n).contains(&set(&["U1.4"])));
+    b.edit(json!({"no_connect": ["U1"]})).unwrap();
+}
+
+#[test]
+fn undo_steps_back_to_the_same_bytes() {
+    let b = Bench::new("undo");
+    let empty = std::fs::read(b.file("t.kicad_sch")).unwrap();
+    b.supply();
+    let first = std::fs::read(b.file("t.kicad_sch")).unwrap();
+    b.edit(json!({"update": [{"reference": "R1", "value": "47k", "fields": {"MPN": "X \"1\""}}]}))
+        .unwrap();
+    assert!(b.ctx.read(None, &["R1".into()]).unwrap()["parts"][0]["value"] == "47k");
+    b.ctx.undo(false).unwrap();
+    assert_eq!(std::fs::read(b.file("t.kicad_sch")).unwrap(), first);
+    b.ctx.undo(false).unwrap();
+    assert_eq!(std::fs::read(b.file("t.kicad_sch")).unwrap(), empty);
+}
+
+/// Adds a sub-sheet that the root uses twice.
+fn use_twice(b: &Bench) {
+    let root = std::fs::read_to_string(b.file("t.kicad_sch")).unwrap();
+    let uuid = |t: &str| t.split("(uuid \"").nth(1).unwrap()[..36].to_string();
+    let id = uuid(&root);
+    let sub = root.replace(&id, "aaaaaaaa-0000-4000-8000-000000000001");
+    std::fs::write(b.file("sub.kicad_sch"), sub).unwrap();
+    let mut sheets = String::new();
+    for (i, name) in ["left", "right"].iter().enumerate() {
+        let y = 40 + 40 * i;
+        sheets += &format!(
+            r#"
+	(sheet (at 200.66 {y}) (size 25.4 20.32) (uuid "bbbbbbbb-0000-4000-8000-00000000000{i}")
+		(property "Sheetname" "{name}" (at 200.66 {y} 0))
+		(property "Sheetfile" "sub.kicad_sch" (at 200.66 {y} 0))
+		(instances (project "t" (path "/{id}" (page "{}")))))"#,
+            i + 2
+        );
+    }
+    let at = root.find("(sheet_instances").unwrap();
+    let text = format!("{}{sheets}\n\t{}", &root[..at], &root[at..]);
+    std::fs::write(b.file("t.kicad_sch"), text).unwrap();
+}
+
+#[test]
+fn a_sheet_used_twice_gets_its_own_references() {
+    let b = Bench::new("twice");
+    use_twice(&b);
+    let done = b
+        .edit(json!({
+            "sheet": "/right/",
+            "add": [
+                {"lib_id": "parts:R", "reference": "R1"},
+                {"lib_id": "parts:C", "reference": "C1"}
+            ],
+            "connect": [
+                {"pins": ["R1.2", "C1.1"]},
+                {"net": "GND", "pins": ["C1.2"]}
+            ]
+        }))
+        .unwrap();
+    assert!(done["file"].as_str().unwrap().ends_with("sub.kicad_sch"));
+    let refs = |sheet: &str| -> BTreeSet<String> {
+        b.ctx.read(Some(sheet), &[]).unwrap()["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["reference"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let (left, right) = (refs("/left/"), refs("/right/"));
+    assert_eq!(right, set(&["R1", "C1"]));
+    assert_eq!(left.len(), 2);
+    assert!(left.is_disjoint(&right), "{left:?}");
+    let before = groups(&b.nets());
+    assert_eq!(b.nets()["GND"].len(), 2);
+    // The same move on the shared sheet keeps the nets of both uses.
+    b.edit(json!({"sheet": "/left/", "update": [
+        {"reference": left.iter().next().unwrap(), "x_mm": 150.0, "y_mm": 120.0}
+    ]}))
+    .unwrap();
+    assert_eq!(groups(&b.nets()), before);
+}
+
+#[test]
+fn labels_that_match_a_power_symbol_are_its_net() {
+    let b = Bench::new("names");
+    b.edit(json!({
+        "add": [
+            {"lib_id": "parts:R", "reference": "R1"},
+            {"lib_id": "parts:R", "reference": "R2"}
+        ],
+        "connect": [
+            {"net": "GND", "pins": ["R1.1"]},
+            {"net": "I2C_~{RST}", "pins": ["R1.2", "R2.2"]}
+        ]
+    }))
+    .unwrap();
+    b.edit(json!({"connect": [{"net": "GND", "pins": ["R2.1"], "style": "label"}]}))
+        .unwrap();
+    let n = b.nets();
+    assert_eq!(n["GND"], set(&["R1.1", "R2.1"]));
+    assert_eq!(n["/I2C_~{RST}"], set(&["R1.2", "R2.2"]));
+}

@@ -67,6 +67,23 @@ pub struct Project {
     issues: Vec<String>,
 }
 
+impl Project {
+    pub fn root_file(&self) -> &str {
+        &self.root_file
+    }
+
+    /// Every placement of every sheet: (file, uuid path, readable path), root first.
+    pub fn sheets(&self) -> impl Iterator<Item = (&str, &str, &str)> {
+        self.instances
+            .iter()
+            .map(|i| (i.file.as_str(), i.path.as_str(), i.name.as_str()))
+    }
+
+    pub fn files(&self) -> impl Iterator<Item = (&String, &SheetFile)> {
+        self.files.iter()
+    }
+}
+
 /// Reads the root schematic and every sheet below it.
 pub fn load(root: &Path) -> Result<Project, String> {
     load_with(root, &crate::source::Files)
@@ -171,6 +188,10 @@ impl BusGroups {
             wires,
             ends,
         }
+    }
+
+    fn is_bus_at(&self, p: Pt) -> bool {
+        self.wires.iter().any(|&w| on_segment(p, w))
     }
 
     /// The bus group at `p`, or a new group of its own when no bus is there.
@@ -279,6 +300,8 @@ pub fn build(project: &Project) -> Netlist {
     let mut bus_sheet_pins: Vec<(usize, usize, String, usize)> = Vec::new();
     // (child instance, hier label text) -> bus group in the child
     let mut bus_hier: HashMap<(usize, String), usize> = HashMap::new();
+    // (instance, bus group, set of the wire) of every bus entry
+    let mut entries: Vec<(usize, usize, usize)> = Vec::new();
     // (instance, bus group) -> member lists of the bus labels on it
     let mut group_labels: HashMap<(usize, usize), Vec<Vec<bus::Member>>> = HashMap::new();
 
@@ -290,11 +313,14 @@ pub fn build(project: &Project) -> Netlist {
         }
     }
 
-    let mut global = |dsu: &mut Dsu, name: &str, set: usize| {
+    // (instance, name) of every global label and power pin
+    let mut globals_on: Vec<(usize, String, usize)> = Vec::new();
+    let mut global = |dsu: &mut Dsu, ii: usize, name: &str, set: usize| {
         let g = *global_names
             .entry(name.to_string())
             .or_insert_with(|| dsu.add());
         dsu.union(g, set);
+        globals_on.push((ii, name.to_string(), g));
     };
 
     for (ii, inst) in project.instances.iter().enumerate() {
@@ -324,6 +350,15 @@ pub fn build(project: &Project) -> Netlist {
             let s = point(&mut dsu, nc);
             no_connects.push(s);
         }
+        for &(a, b) in &file.bus_entries {
+            for (on_bus, on_wire) in [(a, b), (b, a)] {
+                if groups.is_bus_at(on_bus) {
+                    let g = groups.group_at(on_bus, true);
+                    entries.push((ii, g, point(&mut dsu, on_wire)));
+                    taps.push(on_wire);
+                }
+            }
+        }
         for label in &file.labels {
             if bus::is_bus(&label.text) {
                 let g = groups.group_at(label.at, true);
@@ -343,7 +378,7 @@ pub fn build(project: &Project) -> Netlist {
                     let net = match label.kind {
                         LabelKind::Global => {
                             let s = dsu.add();
-                            global(&mut dsu, &m.name, s);
+                            global(&mut dsu, ii, &m.name, s);
                             drivers.push((s, Driver::GlobalLabel(m.name.clone())));
                             s
                         }
@@ -380,7 +415,7 @@ pub fn build(project: &Project) -> Netlist {
             labels_of.push((s, label.text.clone()));
             match label.kind {
                 LabelKind::Global => {
-                    global(&mut dsu, &label.text, s);
+                    global(&mut dsu, ii, &label.text, s);
                     drivers.push((s, Driver::GlobalLabel(label.text.clone())));
                 }
                 LabelKind::Local => {
@@ -452,11 +487,11 @@ pub fn build(project: &Project) -> Netlist {
                     dsu.union(l, s);
                     drivers.push((s, Driver::LocalPower(format!("{}{}", inst.name, sym.value))));
                 } else if global_power && lib.power {
-                    global(&mut dsu, &sym.value, s);
+                    global(&mut dsu, ii, &sym.value, s);
                     drivers.push((s, Driver::GlobalPower(sym.value.clone())));
                 } else if global_power {
                     // Hidden power pins join the global net named after the pin.
-                    global(&mut dsu, &p.name, s);
+                    global(&mut dsu, ii, &p.name, s);
                     drivers.push((s, Driver::GlobalPower(p.name.clone())));
                 }
                 // KiCad shows a pin name in a net name only when it adds something.
@@ -485,7 +520,7 @@ pub fn build(project: &Project) -> Netlist {
                         pin_name: p.name.clone(),
                         pin_type: p.kind.clone(),
                     },
-                    power: lib.power,
+                    power: lib.power || reference.starts_with('#'),
                     rank: (p.kind == "passive", !named, net_name),
                     unconnected_name,
                 });
@@ -546,6 +581,13 @@ pub fn build(project: &Project) -> Netlist {
         }
     }
 
+    // A global label or power symbol joins the labels of the same name on its sheet.
+    for (ii, name, g) in globals_on {
+        if let Some(&l) = local_names.get(&(ii, name)) {
+            dsu.union(g, l);
+        }
+    }
+
     // Sheet pins meet the hierarchical labels of the child sheet.
     for (ci, child) in project.instances.iter().enumerate() {
         let Some((pi, k)) = child.parent else {
@@ -584,6 +626,16 @@ pub fn build(project: &Project) -> Netlist {
             let parent_keys = parent_bus_keys(&pin_members, group_labels.get(&(pi, *g)));
             for (m, pkey) in pin_members.iter().zip(parent_keys) {
                 let parent = *bus_keys.entry((pi, *g, pkey)).or_insert_with(|| dsu.add());
+                // Without a label on it, the bus is named by its sheet pins: a wire
+                // that leaves it with a member's name is that member.
+                if !group_labels.contains_key(&(pi, *g)) {
+                    if let Some(&l) = local_names.get(&(pi, m.name.clone())) {
+                        let mut taken = entries.iter().filter(|e| (e.0, e.1) == (pi, *g));
+                        if taken.any(|e| dsu.find(e.2) == dsu.find(l)) {
+                            dsu.union(parent, l);
+                        }
+                    }
+                }
                 let inner = *bus_keys
                     .entry((ci, cg, m.key.clone()))
                     .or_insert_with(|| dsu.add());

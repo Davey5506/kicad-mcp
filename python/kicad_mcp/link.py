@@ -265,4 +265,6 @@ class KiCadLink:
         except Exception:
             import shutil
 
-            return shutil.which("kicad-cli") or "kicad-cli"
+            from kicad_mcp import _core
+
+            return shutil.which("kicad-cli") or _core.find_kicad_cli() or "kicad-cli"

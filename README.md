@@ -9,8 +9,8 @@ An MCP server that lets Claude work with a **live** KiCad session, in the spirit
 
 | KiCad | Board (PCB editor) | Schematic |
 | --- | --- | --- |
-| 9.x, 10.x | live over IPC | read from the saved `.kicad_sch` files |
-| 11.x | live over IPC | live over IPC (new, may change) |
+| 9.x, 10.x | live over IPC | read from and drawn in the saved `.kicad_sch` files |
+| 11.x | live over IPC | read live over IPC (new, may change), drawn in the saved files |
 
 See the [KiCad IPC API docs](https://dev-docs.kicad.org/en/apis-and-binding/ipc-api/for-addon-developers/).
 
@@ -22,9 +22,12 @@ See the [KiCad IPC API docs](https://dev-docs.kicad.org/en/apis-and-binding/ipc-
 | 2 | Read schematic and board into one design model on startup | done |
 | 3 | Edit the live board, run DRC, ERC and exports | done |
 | 4 | KiCad 11 schematic source, packaging | done |
+| 5 | Create, edit and view schematics | done |
 
-Nothing has been tried against a live KiCad yet: the tests use a fake KiCad
-connection and KiCad's own demo projects.
+The board tools have not been tried against a live KiCad yet: the tests use a
+fake KiCad connection and KiCad's own demo projects. The schematic tools were
+checked with KiCad 10.0.9 on Linux, whose netlist, ERC and Schematic Editor read
+what they draw. They have not been tried on Windows or with KiCad 9.
 
 ## Tools
 
@@ -46,7 +49,14 @@ connection and KiCad's own demo projects.
 | `refill_zones` | Refill every copper zone. |
 | `save_board` | Save the live board to its file. |
 | `run_drc` | KiCad's design rule check on the live board, unsaved edits included, with schematic parity. |
-| `run_erc` | KiCad's electrical rules check on the saved schematic. |
+| `run_erc` | KiCad's electrical rules check on the saved schematic, of the open project or another. |
+| `search_symbols` | Finds symbols in the installed and project libraries. |
+| `get_symbol` | One symbol's pins, units, default footprint and datasheet. |
+| `create_schematic` | Starts a project with an empty schematic. Never replaces one. |
+| `read_schematic` | What is on a sheet: parts, positions and the net of every pin. |
+| `edit_schematic` | Adds, connects, changes, moves and removes parts on a sheet, in one step. |
+| `undo_schematic_edit` | Takes back the last schematic edits, one at a time. |
+| `view_schematic` | A picture of a sheet, drawn by KiCad. |
 | `export_fabrication` | Gerbers, drill, placement CSV, BOM and STEP into `fab/` or a chosen folder. |
 
 The server reads the design as soon as it starts and keeps that copy until
@@ -70,8 +80,8 @@ The server reads the design as soon as it starts and keeps that copy until
   reference. Nets are compared pad by pad in both directions, so a board net
   that splits a schematic net, or joins two of them, is reported as an error.
 
-The netlist has been checked against 11 of KiCad's own demo projects, from 15
-to 1,508 parts: every pad lands on the same net KiCad put it on. Names that
+The netlist has been checked against KiCad 10's own demo projects, up to 1,508
+parts: every pad lands on the same net KiCad put it on. Names that
 KiCad makes up for unlabelled nets, such as `Net-(R1-Pad2)`, sometimes differ
 from KiCad's choice, so those nets are compared by their pads, not by name.
 To rerun that check, see `tests/demo_projects.rs`.
@@ -99,6 +109,29 @@ settings, custom rules, library tables and schematics, into a temporary folder
 and runs the `kicad-cli` that ships with the running KiCad there. ERC and the
 BOM read the saved schematic. The core reads the JSON reports back into a short
 summary with the first 100 violations.
+
+## How schematics are drawn
+
+KiCad 9 and 10 have no way to change an open schematic from outside, so the
+Rust core writes the `.kicad_sch` files. KiCad need not be running.
+
+1. Claude names the parts and which pins belong together. Positions are
+   optional: parts are placed next to what they connect to.
+2. The core draws short wires, puts power symbols on supplies and uses labels
+   where a wire would be long or would cross something. The rest of the file
+   stays as it was, byte for byte.
+3. It then reads the result back and compares every net with the one before. If
+   anything was joined or split that was not asked for, nothing is written.
+4. The file is replaced in one step. The old text is kept in
+   `<project>-backups/kicad-mcp`, for `undo_schematic_edit`.
+
+If the Schematic Editor has the project open, an edit is refused until you have
+saved there. Afterwards use **File > Revert** in the editor to load the new
+version, before you change anything: saving first would overwrite the edit.
+
+Limits: new sub-sheets and buses cannot be drawn yet, though parts can be added
+to sub-sheets that exist. After a change, use **Tools > Update PCB from
+Schematic** in KiCad to bring it to the board.
 
 ## Install
 
@@ -236,6 +269,12 @@ src/                 Rust core and its PyO3 bindings (lib.rs)
   schematic.rs       .kicad_sch reader
   netlist.rs, bus.rs hierarchy, connectivity and net names
   board.rs           .kicad_pcb reader
+  symlib.rs          symbol libraries: tables, search, loading
+  scene.rs           where everything on a sheet is, and what touches what
+  place.rs, route.rs positions for new parts, paths for wires
+  draw.rs            plans schematic edits and checks the nets afterwards
+  schfile.rs         new projects, safe saving, undo, open-file lock
+  schtools.rs        what the schematic tools do, on top of the files above
   design.rs          schematic and board merge and checks
   edit.rs            plans and checks board edits
   checks.rs          kicad-cli commands, staging and DRC/ERC report reading
@@ -245,5 +284,5 @@ src/                 Rust core and its PyO3 bindings (lib.rs)
   install.rs         Claude Desktop config location and merge
 python/kicad_mcp/    MCP server (server.py), KiCad connection (link.py), CLI (__main__.py)
 packaging/           KiCad plugin files, the script that zips them and its check
-tests/               Python tests (fake KiCad link), Rust fixture and demo checks
+tests/               Python tests (fake KiCad link), Rust drawing tests, fixtures and demo checks
 ```

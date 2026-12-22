@@ -100,9 +100,23 @@ and runs the `kicad-cli` that ships with the running KiCad there. ERC and the
 BOM read the saved schematic. The core reads the JSON reports back into a short
 summary with the first 100 violations.
 
-## Install as a KiCad plugin
+## Install
 
-One zip works on Windows, Linux (x86-64) and Apple silicon Macs.
+There are three ways to install the server. **Pick one and follow only that
+section.** Each is complete on its own.
+
+| Option | Best for | You need |
+| --- | --- | --- |
+| [A. KiCad plugin](#option-a-kicad-plugin-recommended) (recommended) | Most people | KiCad 9 or 10 |
+| [B. Prebuilt wheel](#option-b-prebuilt-wheel) | Managing the Python environment yourself | KiCad 9 or 10, Python 3.11 or newer |
+| [C. Build from source](#option-c-build-from-source) | Changing the code | KiCad 9 or 10, Python 3.11 or newer, [Rust](https://rustup.rs/) |
+
+If you switch later, the option you set up last is the one Claude Desktop uses.
+
+### Option A: KiCad plugin (recommended)
+
+One zip works on Windows, Linux (x86-64) and Apple silicon Macs. There is
+nothing to run in a terminal.
 
 1. Get `kicad-mcp-plugin-<version>.zip` from the
    [releases](https://github.com/Davey5506/kicad-mcp/releases), or from the
@@ -115,31 +129,51 @@ One zip works on Windows, Linux (x86-64) and Apple silicon Macs.
 4. Open a board in the PCB editor. KiCad now sets up the plugin's Python
    environment in the background. This needs the internet, because the
    dependencies come from PyPI.
-5. Press **Connect Claude to KiCad** in the toolbar when it appears, then
-   restart Claude Desktop. Press it again after moving to a new KiCad version.
+5. Press **Connect Claude to KiCad** in the toolbar when it appears.
+6. Restart Claude Desktop and ask Claude for the KiCad status.
 
 Claude Desktop starts the server itself, from the plugin's environment, so the
-button is only for setup. Quit Claude Desktop before updating the plugin:
-Windows cannot replace files that are in use.
+button is only for setup. Press it again after moving to a new KiCad version.
+Quit Claude Desktop before updating the plugin: Windows cannot replace files
+that are in use.
 
 The plugin needs Python 3.11 or newer. If the button never appears, check which
 Python KiCad uses in **Preferences > Plugins**, then right-click the action
 there and choose **Recreate Plugin Environment**.
 
-## Set up without the plugin (Windows)
+### Option B: Prebuilt wheel
 
-1. Install Python 3.11 or newer and KiCad 9 or 10.
-2. In KiCad, open **Preferences > Plugins** and turn on the KiCad API. Open your project and its board in the PCB editor.
-3. Install the server. Either take a wheel from the
+These commands are for PowerShell on Windows.
+
+1. In KiCad, open **Preferences > Plugins** and turn on the KiCad API. Open
+   your project and its board in the PCB editor.
+2. Download `wheel-x86_64-pc-windows-msvc` from the artifacts of a
    [Release workflow](https://github.com/Davey5506/kicad-mcp/actions/workflows/release.yml)
-   (no Rust needed):
+   run and extract the `.whl` file from it. Any folder will do; it does not go
+   inside the virtual environment.
+3. In the folder that holds the `.whl` file, create a virtual environment and
+   install the wheel into it:
 
    ```powershell
    py -m venv $HOME\kicad-mcp
    & $HOME\kicad-mcp\Scripts\pip install (Get-Item kicad_mcp-*-win_amd64.whl)
    ```
 
-   or build from source with [Rust](https://rustup.rs/) installed:
+4. Add the server to Claude Desktop:
+
+   ```powershell
+   & $HOME\kicad-mcp\Scripts\kicad-mcp.exe install-claude
+   ```
+
+5. Restart Claude Desktop and ask Claude for the KiCad status.
+
+### Option C: Build from source
+
+These commands are for PowerShell on Windows.
+
+1. In KiCad, open **Preferences > Plugins** and turn on the KiCad API. Open
+   your project and its board in the PCB editor.
+2. Build the server into a virtual environment:
 
    ```powershell
    git clone https://github.com/Davey5506/kicad-mcp
@@ -150,31 +184,34 @@ there and choose **Recreate Plugin Environment**.
    maturin develop --release
    ```
 
-4. Add it to Claude Desktop from the same environment (activate it first,
-   or give the full path, such as `$HOME\kicad-mcp\Scripts\kicad-mcp.exe`):
+3. In the same window, add the server to Claude Desktop:
 
    ```powershell
    kicad-mcp install-claude
    ```
 
-   This adds a `kicad` entry to `claude_desktop_config.json` (in
-   `%APPDATA%\Claude`, or the Microsoft Store app's own folder), keeps your
-   other settings and saves the old file as `.bak`. Use `--dry-run` to see
-   the result first. The entry it writes looks like this:
+4. Restart Claude Desktop and ask Claude for the KiCad status.
 
-   ```json
-   {
-     "mcpServers": {
-       "kicad": {
-         "command": "C:\\Users\\you\\kicad-mcp\\Scripts\\python.exe",
-         "args": ["-m", "kicad_mcp"]
-       }
-     }
-   }
-   ```
+## What setup changes in Claude Desktop
 
-5. Restart Claude Desktop and ask Claude for the KiCad status. `kicad-mcp status`
-   prints the same report in a terminal.
+This is background, not another step. The plugin's button and `install-claude`
+do the same thing: they add a `kicad` entry to `claude_desktop_config.json` (in
+`%APPDATA%\Claude`, or the Microsoft Store app's own folder), keep your other
+settings and save the old file as `.bak`. `install-claude --dry-run` shows the
+result without writing it. The entry looks like this:
+
+```json
+{
+  "mcpServers": {
+    "kicad": {
+      "command": "C:\\Users\\you\\kicad-mcp\\Scripts\\python.exe",
+      "args": ["-m", "kicad_mcp"]
+    }
+  }
+}
+```
+
+With option B or C, `kicad-mcp status` prints the KiCad status in a terminal.
 
 ## Develop
 

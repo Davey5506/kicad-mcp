@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde_json::{json, Value};
 
 use crate::board::Pad;
-use crate::design::{auto_named, natural, Design, Finding, Part, Severity};
+use crate::design::{natural, Design, Finding, Part, Severity};
 use crate::netlist::{Net, NetNode};
 use crate::project::Loaded;
 use crate::table::{num, table, Select};
@@ -185,13 +185,15 @@ fn has_copper(p: &Pad) -> bool {
     p.layers.is_empty() || p.layers.iter().any(|l| l.ends_with(".Cu"))
 }
 
-/// A schematic net name worth showing beside the board's: a real difference, not
-/// two names that KiCad made up.
-fn other_name(schematic: &str, board: &str) -> Value {
-    if schematic == board || (auto_named(schematic) && auto_named(board)) {
+/// `name` when it differs from the net it is shown beside. Names KiCad made up
+/// count too, because edits need the board's name. Only an unused pin's own net
+/// is the same net under any name.
+fn other_name(name: &str, beside: &str) -> Value {
+    let unused = |n: &str| n.starts_with("unconnected-(");
+    if name == beside || (unused(name) && unused(beside)) {
         Value::Null
     } else {
-        json!(schematic)
+        json!(name)
     }
 }
 
@@ -231,8 +233,8 @@ pub fn component(d: &Design, reference: &str, pins: &Select) -> Option<Value> {
     };
     let mut on_board = HashSet::new();
     for p in part.board.iter().flat_map(|f| &f.pads) {
-        on_board.insert(p.number.as_str());
         if has_copper(p) {
+            on_board.insert(p.number.as_str());
             add(&p.number, nodes.get(p.number.as_str()), Some(p));
         }
     }
@@ -246,11 +248,14 @@ pub fn component(d: &Design, reference: &str, pins: &Select) -> Option<Value> {
     columns.push("schematic_net");
 
     let needle = format!("{} ", part.reference);
+    let renamed = format!("Schematic {needle}");
     let findings: Vec<Value> = d
         .findings
         .iter()
         .filter(|f| {
-            f.message.starts_with(&needle) || f.message.contains(&format!("{}.", part.reference))
+            f.message.starts_with(&needle)
+                || f.message.starts_with(&renamed)
+                || f.message.contains(&format!("{}.", part.reference))
         })
         .take(10)
         .map(short_finding)
@@ -273,6 +278,10 @@ pub fn component(d: &Design, reference: &str, pins: &Select) -> Option<Value> {
                 "footprint": f.footprint, "value": f.value, "layer": f.layer,
                 "x_mm": num(f.x), "y_mm": num(f.y), "rotation_deg": num(f.rotation),
             });
+            // Edits find parts by the board's reference.
+            if f.reference != part.reference {
+                v["reference"] = json!(f.reference);
+            }
             flag(&mut v, "locked", f.locked);
             flag(&mut v, "dnp", f.dnp);
             v
@@ -296,7 +305,9 @@ fn flag(v: &mut Value, key: &str, on: bool) {
 pub fn net(d: &Design, name: &str, pads: &Select) -> Option<Value> {
     let v = d.nets.get(name)?;
     let pins = schematic_pins(d);
+    // Pads carry the board's reference, which edits use, even if the schematic's differs.
     let mut found: Vec<(&str, &str, Option<&Pad>, Option<&NetNode>)> = Vec::new();
+    let mut seen: HashSet<(&str, &str)> = HashSet::new();
     for part in d.parts.values() {
         for p in part
             .board
@@ -310,19 +321,20 @@ pub fn net(d: &Design, name: &str, pads: &Select) -> Option<Value> {
                 .and_then(|_| pins.get(&(part.reference.as_str(), p.number.as_str())));
             // Pads the schematic puts on this net count too, whatever the board calls it.
             if p.net == name || node.is_some_and(|(n, _)| n.name == name) {
-                found.push((&part.reference, &p.number, Some(p), node.map(|x| x.1)));
+                let reference = part.board.as_ref().map_or("", |f| f.reference.as_str());
+                found.push((reference, &p.number, Some(p), node.map(|x| x.1)));
+                seen.insert((&part.reference, &p.number));
             }
         }
     }
-    let seen: HashSet<(&str, &str)> = found.iter().map(|x| (x.0, x.1)).collect();
     for x in v.schematic.iter().flat_map(|n| &n.nodes) {
         if !seen.contains(&(x.reference.as_str(), x.pin.as_str())) {
             found.push((&x.reference, &x.pin, None, Some(x)));
         }
     }
     found.retain(|(r, _, pad, node)| {
-        pads.matches([*r, node.map_or("", |n| n.pin_name.as_str())])
-            && pads.inside(pad.map(|p| p.at))
+        let (reference, pin) = node.map_or(("", ""), |n| (&n.reference, &n.pin_name));
+        pads.matches([*r, reference, pin]) && pads.inside(pad.map(|p| p.at))
     });
     found.sort_by_cached_key(|x| (natural(x.0), natural(x.1)));
     let rows = found

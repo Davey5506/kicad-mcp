@@ -218,7 +218,8 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
         """Show one part as the schematic and the board see it: value, footprint, position,
         findings, and each pin's name, net and pad position on the board in mm, ready for
         add_tracks. A pin without a position has no pad on the board. schematic_net appears where
-        the schematic names the net differently. reference: such as R12 or U3.
+        the schematic names the net differently, and board.reference where the board names the
+        part differently; edits use the board's names. reference: such as R12 or U3.
         filter: only pins with this text in the number, name or net. limit: most pins to return."""
         found = cache.get().component(reference, filter, max(1, limit))
         if found is None:

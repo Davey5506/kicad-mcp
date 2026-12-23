@@ -158,3 +158,61 @@ def test_live_schematic_sheets_are_used_when_kicad_sends_them():
     out = call(create_server(LiveSchematicLink(), preload=False), "design_snapshot").structured_content
     assert out["files"]["schematic_source"] == "live"
     assert out["checks"]["warnings"] == 0
+
+
+class ChangedBoardLink(FixtureLink):
+    """The fixture board with some text replaced."""
+
+    def __init__(self, *changes: tuple[str, str]) -> None:
+        super().__init__()
+        self.changes = changes
+
+    def design_inputs(self) -> DesignInputs:
+        inputs = super().design_inputs()
+        for old, new in self.changes:
+            assert old in inputs.board_text
+            inputs.board_text = inputs.board_text.replace(old, new)
+        return inputs
+
+
+class UnlabelledLink(ChangedBoardLink):
+    """The fixture schematic without the MID label and sheet pin, so KiCad makes up the net's name."""
+
+    def design_inputs(self) -> DesignInputs:
+        inputs = super().design_inputs()
+        lines = (FIXTURE / "divider.kicad_sch").read_text().splitlines()
+        kept = [x for x in lines if '(label "MID"' not in x and '(pin "MID"' not in x]
+        assert len(kept) == len(lines) - 2
+        inputs.schematic_texts = [
+            ("divider.kicad_sch", "\n".join(kept)),
+            ("sub.kicad_sch", (FIXTURE / "sub.kicad_sch").read_text()),
+        ]
+        return inputs
+
+
+def test_made_up_net_names_that_differ_are_shown():
+    server = create_server(UnlabelledLink(('(net "/MID")', '(net "Net-(U1-OUT)")')), preload=False)
+    r1 = rows(call(server, "get_component", reference="R1").structured_content["pins"])
+    name = r1[1]["schematic_net"]
+    assert name.startswith("Net-(") and r1[1]["net"] == "Net-(U1-OUT)"
+    pads = rows(call(server, "get_net", name=name).structured_content["pads"])
+    assert [(p["pad"], p["board_net"]) for p in pads] == [
+        ("R1.2", "Net-(U1-OUT)"),
+        ("R2.1", "Net-(U1-OUT)"),
+    ]
+
+
+def test_part_with_another_reference_on_the_board_says_so():
+    server = create_server(ChangedBoardLink(('"Reference" "R1"', '"Reference" "R5"')), preload=False)
+    r1 = call(server, "get_component", reference="R1").structured_content
+    assert r1["board"]["reference"] == "R5"
+    assert r1["findings"][0]["kind"] == "reference_mismatch"
+    mid = call(server, "get_net", name="/MID").structured_content
+    assert [p["pad"] for p in rows(mid["pads"])] == ["R2.1", "R3.1", "R5.2"]
+
+
+def test_pin_whose_pad_has_no_copper_is_still_listed():
+    old = '(pad "2" smd roundrect (at 0.8 0 90) (size 0.9 0.95) (layers "F.Cu") (net "/MID"))'
+    server = create_server(ChangedBoardLink((old, old.replace("F.Cu", "F.Paste"))), preload=False)
+    pins = rows(call(server, "get_component", reference="R1").structured_content["pins"])
+    assert [(p["pin"], p["x_mm"]) for p in pins] == [("1", 110), ("2", None)]

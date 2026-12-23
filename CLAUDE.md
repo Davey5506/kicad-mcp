@@ -6,6 +6,11 @@ MCP server for a live KiCad 9/10 instance. Read README.md for setup and layout.
 
 Python only moves data between Claude, KiCad and Rust. Any decision or computation (version checks, parsing, netlists, geometry, edit planning, report parsing) goes in the Rust core under `src/`. Keep the Rust logic in plain modules with `cargo test` unit tests and keep `src/lib.rs` to thin PyO3 bindings.
 
+## Tool results
+
+* Results cost Claude context. Return lists through `table::table` (columns and rows, shared values once), filter with `table::Select` and give every list a limit, with `total` beside it.
+* The JSON text comes from MCP SDK 2.4 or newer, which writes it without indentation. Older versions indent it, so keep the `mcp>=2.4` floor.
+
 ## KiCad facts
 
 * KiCad 9 and 10: the IPC API reaches the PCB editor only. The schematic is read from and drawn in the `.kicad_sch` files.

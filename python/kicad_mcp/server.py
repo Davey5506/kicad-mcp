@@ -11,7 +11,7 @@ import threading
 from pathlib import Path
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -31,6 +31,11 @@ the schematic and board disagree. Use `get_component`, `get_net`,
 `list_components`, `list_nets` and `design_findings` for detail. Call
 `design_snapshot` with refresh=true after the user changes the design in KiCad.
 If anything fails, call `status` to see whether KiCad is reachable.
+
+Lists come as `columns` and `rows`. `every_row` holds what all shown rows share,
+and a column that would be empty is left out. `total` above `shown` means there
+is more: narrow the call with filter or area before raising limit. Ask for the
+part of a large board you are working on, not all of it.
 
 Edits (`move_footprints`, `arrange_footprints`, `add_tracks`, `add_via`,
 `delete_routing`, `set_locked`) work in millimetres on the live board. Each one
@@ -68,6 +73,11 @@ WRITE_FILES = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempot
 
 CHECK_TIMEOUT_S = 900
 PICTURE_WIDTH = 1500
+
+Area = Annotated[
+    tuple[float, float, float, float],
+    Field(description="Only this rectangle of the board: [x1, y1, x2, y2] in mm"),
+]
 
 
 class Move(BaseModel):
@@ -204,40 +214,54 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
         return json.loads(cache.get(refresh).summary())
 
     @server.tool(title="Component details", annotations=READ_ONLY)
-    def get_component(reference: str) -> dict[str, Any]:
+    def get_component(reference: str, filter: str = "", limit: int = 200) -> dict[str, Any]:
         """Show one part as the schematic and the board see it: value, footprint, position,
-        pins with their nets and any findings about it. reference: such as R12 or U3."""
-        found = cache.get().component(reference)
+        findings, and each pin's name, net and pad position on the board in mm, ready for
+        add_tracks. A pin without a position has no pad on the board. schematic_net appears where
+        the schematic names the net differently, and board.reference where the board names the
+        part differently; edits use the board's names. reference: such as R12 or U3.
+        filter: only pins with this text in the number, name or net. limit: most pins to return."""
+        found = cache.get().component(reference, filter, max(1, limit))
         if found is None:
             raise ToolError(f"No part {reference}. Use list_components to see what exists.")
         return json.loads(found)
 
     @server.tool(title="Net details", annotations=READ_ONLY)
-    def get_net(name: str) -> dict[str, Any]:
-        """Show one net: its schematic pins and labels, and its pads, tracks, vias and zones
-        on the board. name: the exact net name, such as GND or /SDA."""
-        found = cache.get().net(name)
+    def get_net(name: str, filter: str = "", area: Area | None = None, limit: int = 100) -> dict[str, Any]:
+        """Show one net: its tracks, vias and zones, and each pad's position in mm, size and copper
+        layers, ready for add_tracks. A pad without a position is only in the schematic.
+        board_net appears where the board has the pad on another net. name: the exact net name,
+        such as GND or /SDA. filter: only pads with this text in the part or pin name.
+        limit: most pads to return."""
+        found = cache.get().net(name, filter, area, max(1, limit))
         if found is None:
             raise ToolError(f"No net named {name!r}. Use list_nets to search.")
         return json.loads(found)
 
     @server.tool(title="List components", annotations=READ_ONLY)
-    def list_components(filter: str = "", limit: int = 200) -> dict[str, Any]:
-        """List parts with value, footprint and board position. filter: text to match in the
-        reference, value or footprint. limit: most rows to return."""
-        return json.loads(cache.get().list_components(filter, max(1, limit)))
+    def list_components(filter: str = "", area: Area | None = None, limit: int = 100) -> dict[str, Any]:
+        """List parts with value, footprint and board position; a part without a position is not on
+        the board. filter: text to match in the reference, value or footprint.
+        limit: most rows to return."""
+        return json.loads(cache.get().list_components(filter, area, max(1, limit)))
 
     @server.tool(title="List nets", annotations=READ_ONLY)
-    def list_nets(filter: str = "", limit: int = 200) -> dict[str, Any]:
+    def list_nets(
+        filter: str = "", area: Area | None = None, unrouted: bool = False, limit: int = 100
+    ) -> dict[str, Any]:
         """List nets with their pin count and copper. filter: text to match in the name.
-        limit: most rows to return."""
-        return json.loads(cache.get().list_nets(filter, max(1, limit)))
+        area: nets with a pad there. unrouted: only nets with several pads and no copper at all;
+        for partly routed nets use run_drc with show=["unconnected"]. limit: most rows to return."""
+        return json.loads(cache.get().list_nets(filter, area, unrouted, max(1, limit)))
 
     @server.tool(title="Design findings", annotations=READ_ONLY)
-    def design_findings(severity: Literal["error", "warning", "info"] | None = None) -> dict[str, Any]:
-        """List every place where the schematic and board disagree, and other notes.
-        severity: only this level."""
-        return json.loads(cache.get().findings(severity))
+    def design_findings(
+        severity: Literal["error", "warning", "info"] | None = None, filter: str = "", limit: int = 50
+    ) -> dict[str, Any]:
+        """List the places where the schematic and board disagree, and other notes, with a count
+        by kind. severity: only this level. filter: text to match, such as a reference or a kind.
+        limit: most rows to return."""
+        return json.loads(cache.get().findings(severity, filter, max(1, limit)))
 
     def edit(request: dict[str, Any], dry_run: bool) -> dict[str, Any]:
         # Plan against a fresh copy: the user may have changed the board.
@@ -251,7 +275,7 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
             raise ToolError("Nothing to change.")
         result = {"summary": plan["summary"], "warnings": plan["warnings"]}
         if dry_run:
-            result.update(applied=False, planned=plan["ops"])
+            result.update(applied=False, planned=plan["preview"])
             return result
         try:
             done = link.apply_plan(plan["ops"], plan["summary"])
@@ -303,7 +327,7 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
         dry_run: bool = False,
     ) -> dict[str, Any]:
         """Route a net as straight segments through the points, given as [x_mm, y_mm].
-        Refuses points that touch copper of another net. Use get_net to find pad positions."""
+        Refuses points that touch copper of another net. get_net and get_component give pad positions."""
         request = {"kind": "tracks", "net": net, "points": points, "layer": layer, "width_mm": width_mm}
         return edit(request, dry_run)
 
@@ -366,6 +390,7 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
         project: str | None = None,
         on_done: Any = None,
         inputs: DesignInputs | None = None,
+        listing: dict[str, Any] | None = None,
         **options: Any,
     ) -> dict[str, Any]:
         try:
@@ -408,16 +433,27 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
                     stdout=proc.stdout,
                     stderr=proc.stderr,
                     report_text=report_text,
+                    **(listing or {}),
                 )
             )
             # The work folder is gone after this, so take files out of it now.
             return on_done(result) if on_done else result
 
     @server.tool(title="Run DRC", annotations=READ_ONLY)
-    async def run_drc(schematic_parity: bool = True) -> dict[str, Any]:
+    async def run_drc(
+        schematic_parity: bool = True,
+        show: list[Literal["errors", "warnings", "unconnected", "parity"]] | None = None,
+        filter: str = "",
+        area: Area | None = None,
+        limit: int = 25,
+    ) -> dict[str, Any]:
         """Run KiCad's design rule check on the live board, unsaved edits included, with the
-        project's rules. schematic_parity: also compare the board with the schematic."""
-        return await asyncio.to_thread(run_cli, "drc", schematic_parity=schematic_parity)
+        project's rules. Always counts everything; the rest picks what is listed.
+        schematic_parity: also compare the board with the schematic. show: only these, such as
+        ["unconnected"] for the open connections. filter: text to match in the type or items,
+        such as clearance, R12 or [GND]. limit: most rows in each list, errors first."""
+        listing = {"show": show or [], "filter": filter, "area": area, "limit": max(1, limit)}
+        return await asyncio.to_thread(run_cli, "drc", listing=listing, schematic_parity=schematic_parity)
 
     def check_copy(inputs: DesignInputs) -> dict[str, Any]:
         version = link.collect().kicad_version
@@ -510,10 +546,17 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
         return {"summary": "Autorouter stopped."}
 
     @server.tool(title="Run ERC", annotations=READ_ONLY)
-    async def run_erc(project: str | None = None) -> dict[str, Any]:
-        """Run KiCad's electrical rules check on the saved schematic. project: path of the
-        project if it is not the one open in KiCad."""
-        return await asyncio.to_thread(run_cli, "erc", project)
+    async def run_erc(
+        project: str | None = None,
+        show: list[Literal["errors", "warnings"]] | None = None,
+        filter: str = "",
+        limit: int = 25,
+    ) -> dict[str, Any]:
+        """Run KiCad's electrical rules check on the saved schematic. Always counts everything.
+        project: path of the project if it is not the one open in KiCad. show: list only these.
+        filter: text to match in the type, sheet or items. limit: most rows, errors first."""
+        listing = {"show": show or [], "filter": filter, "limit": max(1, limit)}
+        return await asyncio.to_thread(run_cli, "erc", project, listing=listing)
 
     @server.tool(title="Export fabrication files", annotations=WRITE_FILES)
     async def export_fabrication(
@@ -578,7 +621,7 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
         project: str | None = None, sheet: str | None = None, references: list[str] | None = None
     ) -> dict[str, Any]:
         """Show what is on a saved schematic sheet: parts with position, rotation and the net of
-        every pin. project: its path, if not the one open in KiCad. sheet: file, name or path
+        every pin, in the order of `pin_columns`. project: its path, if not the one open in KiCad. sheet: file, name or path
         such as /power/, by default the root. references: only these parts."""
         return ask(lambda: schematic(project).read(sheet, references or []))
 

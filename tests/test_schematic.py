@@ -59,7 +59,7 @@ DIVIDER = {
 
 def nets(server, project):
     out = call(server, "read_schematic", project=project).structured_content
-    return {f"{p['reference']}.{x['number']}": x["net"] for p in out["parts"] for x in p["pins"]}
+    return {f"{p['reference']}.{number}": net for p in out["parts"] for number, _name, net in p["pins"]}
 
 
 def test_symbols_are_found_and_described(server, project):

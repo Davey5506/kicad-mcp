@@ -140,6 +140,9 @@ fn demo_track_ends_meet_pads() {
             }
         }
         println!("{}: {hits} track ends on same-net pads ({rotated} on rotated parts), {wrong_net} on other nets", pcb.display());
+        if b.tracks.is_empty() {
+            continue; // an unrouted board has nothing to compare
+        }
         // Stacked pads of different parts can share a centre, so allow a few.
         assert!(hits > 10 * wrong_net, "pads look misplaced");
     }

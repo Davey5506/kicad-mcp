@@ -3,18 +3,20 @@ name: Release
 # Builds one wheel per platform (abi3, so one wheel fits every Python version)
 # and packs them into the zip that KiCad installs as a plugin. Run it by hand
 # to get both as artifacts, or push a tag such as v0.2.0 to attach them to a
-# GitHub release. Pull requests that touch packaging build them too, without
-# releasing.
+# GitHub release. Pull requests that change the code, tests or packaging build
+# them too, without releasing.
 on:
   workflow_dispatch:
   pull_request:
     paths:
       - ".github/workflows/release.yml"
       - "packaging/**"
-      - "python/kicad_mcp/__main__.py"
-      - "src/install.rs"
+      - "python/**"
+      - "src/**"
+      - "tests/**"
       - "pyproject.toml"
       - "Cargo.toml"
+      - "Cargo.lock"
   push:
     tags: ["v*"]
 

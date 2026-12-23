@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use crate::project::{self, Inputs};
+use crate::table::{num, table, Select};
 
-/// How many violations a report lists in full.
-const LIST_LIMIT: usize = 100;
+/// How many items each section of a report lists unless asked for more.
+pub const LIST_LIMIT: usize = 25;
 
 pub const KINDS: &[&str] = &[
     "drc", "erc", "gerbers", "drill", "pos", "bom", "step", "svg",
@@ -376,26 +377,27 @@ fn plot_name(root: &Path, sheet: Option<&str>) -> Result<String, String> {
     Ok(format!("{name}.svg"))
 }
 
-fn item_text(v: &Value) -> Value {
-    let items: Vec<Value> = v
-        .get("items")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(|i| {
-            json!({
-                "description": i.get("description").and_then(Value::as_str).unwrap_or(""),
-                "uuid": i.get("uuid").and_then(Value::as_str).unwrap_or(""),
-                "at_mm": i.get("pos").map(|p| json!([p.get("x"), p.get("y")])),
-            })
-        })
-        .collect();
-    json!({
-        "type": v.get("type").and_then(Value::as_str).unwrap_or(""),
-        "severity": v.get("severity").and_then(Value::as_str).unwrap_or(""),
-        "description": v.get("description").and_then(Value::as_str).unwrap_or(""),
-        "items": items,
-    })
+/// What a report should list. The counts always cover everything.
+#[derive(Debug, Clone)]
+pub struct Listing {
+    /// Any of `errors`, `warnings`, `unconnected` and `parity`; empty lists all.
+    pub show: Vec<String>,
+    pub select: Select,
+}
+
+impl Default for Listing {
+    fn default() -> Listing {
+        Listing {
+            show: Vec::new(),
+            select: Select::new("", None, LIST_LIMIT),
+        }
+    }
+}
+
+impl Listing {
+    fn shows(&self, what: &str) -> bool {
+        self.show.is_empty() || self.show.iter().any(|s| s == what)
+    }
 }
 
 #[derive(Default)]
@@ -404,33 +406,80 @@ struct Tally {
     warnings: usize,
     excluded: usize,
     by_type: std::collections::BTreeMap<String, usize>,
-    listed: Vec<Value>,
+    listed: Vec<Vec<Value>>,
 }
 
 impl Tally {
-    fn add(&mut self, v: &Value, extra: Option<(&str, Value)>) {
+    fn count(&self) -> usize {
+        self.errors + self.warnings
+    }
+
+    fn add(&mut self, v: &Value, sheet: Option<&str>, listing: &Listing, part: Option<&str>) {
         if v.get("excluded").and_then(Value::as_bool).unwrap_or(false) {
             self.excluded += 1;
             return;
         }
-        match v.get("severity").and_then(Value::as_str) {
-            Some("error") => self.errors += 1,
-            _ => self.warnings += 1,
+        let st = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let error = st(v, "severity") == "error";
+        if error {
+            self.errors += 1;
+        } else {
+            self.warnings += 1;
         }
-        let t = v.get("type").and_then(Value::as_str).unwrap_or("unknown");
-        *self.by_type.entry(t.into()).or_default() += 1;
-        if self.listed.len() < LIST_LIMIT {
-            let mut item = item_text(v);
-            if let Some((k, x)) = extra {
-                item[k] = x;
-            }
-            self.listed.push(item);
+        let kind = match st(v, "type") {
+            t if t.is_empty() => "unknown".into(),
+            t => t,
+        };
+        *self.by_type.entry(kind.clone()).or_default() += 1;
+
+        if !listing.shows(part.unwrap_or(if error { "errors" } else { "warnings" })) {
+            return;
         }
+        let mut points = Vec::new();
+        let items: Vec<String> = v
+            .get("items")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|i| {
+                let what = st(i, "description");
+                let at = |k: &str| i.get("pos")?.get(k)?.as_f64();
+                match (at("x"), at("y")) {
+                    (Some(x), Some(y)) => {
+                        points.push((x, y));
+                        format!("{what} @ {}, {}", num(x), num(y))
+                    }
+                    _ => what,
+                }
+            })
+            .collect();
+        let description = st(v, "description");
+        let words = [kind.as_str(), &description, sheet.unwrap_or("")];
+        let words = words.into_iter().chain(items.iter().map(String::as_str));
+        if listing.select.matches(words) && listing.select.inside(points) {
+            self.listed.push(vec![
+                json!(items),
+                json!(description),
+                json!(if error { "error" } else { "warning" }),
+                json!(kind),
+                json!(sheet),
+            ]);
+        }
+    }
+
+    /// The listed rows, errors first.
+    fn table(mut self, limit: usize) -> Value {
+        self.listed.sort_by_key(|r| r[2] != "error");
+        table(
+            &["items", "description", "severity", "type", "sheet"],
+            self.listed,
+            limit,
+        )
     }
 }
 
 /// Reads a kicad-cli DRC or ERC JSON report into a short summary.
-pub fn parse_report(kind: &str, text: &str) -> Result<Value, String> {
+pub fn parse_report(kind: &str, text: &str, listing: &Listing) -> Result<Value, String> {
     let v: Value = serde_json::from_str(text)
         .map_err(|e| format!("The {kind} report is not valid JSON: {e}"))?;
     let arr = |k: &str| {
@@ -440,33 +489,41 @@ pub fn parse_report(kind: &str, text: &str) -> Result<Value, String> {
             .unwrap_or_default()
     };
     let mut main = Tally::default();
-    let mut out = json!({ "kind": kind, "kicad_version": v.get("kicad_version"), "units": v.get("coordinate_units") });
+    let mut out = json!({ "kind": kind, "kicad_version": v.get("kicad_version") });
+    let limit = listing.select.limit;
     match kind {
         "drc" => {
             for x in arr("violations") {
-                main.add(&x, None);
+                main.add(&x, None, listing, None);
             }
             let mut unconnected = Tally::default();
             for x in arr("unconnected_items") {
-                unconnected.add(&x, None);
+                unconnected.add(&x, None, listing, Some("unconnected"));
             }
             let mut parity = Tally::default();
             for x in arr("schematic_parity") {
-                parity.add(&x, None);
+                parity.add(&x, None, listing, Some("parity"));
             }
-            out["unconnected"] = json!({ "count": unconnected.errors + unconnected.warnings, "listed": unconnected.listed });
-            out["schematic_parity"] =
-                json!({ "count": parity.errors + parity.warnings, "listed": parity.listed });
             let total_errors = main.errors + unconnected.errors + parity.errors;
             out["passed"] = json!(total_errors == 0);
             out["summary"] = json!(format!(
                 "DRC: {} errors and {} warnings, {} unconnected items, {} schematic parity issues{}.",
                 main.errors,
                 main.warnings,
-                unconnected.errors + unconnected.warnings,
-                parity.errors + parity.warnings,
+                unconnected.count(),
+                parity.count(),
                 excluded_note(main.excluded + unconnected.excluded + parity.excluded)
             ));
+            for (key, name, tally) in [
+                ("unconnected", "unconnected", unconnected),
+                ("schematic_parity", "parity", parity),
+            ] {
+                let count = tally.count();
+                out[key] = json!({ "count": count });
+                if count > 0 && listing.shows(name) {
+                    out[key]["list"] = tally.table(limit);
+                }
+            }
         }
         "erc" => {
             for sheet in arr("sheets") {
@@ -481,7 +538,7 @@ pub fn parse_report(kind: &str, text: &str) -> Result<Value, String> {
                     .into_iter()
                     .flatten()
                 {
-                    main.add(x, Some(("sheet", json!(path))));
+                    main.add(x, Some(&path), listing, None);
                 }
             }
             out["passed"] = json!(main.errors == 0);
@@ -497,11 +554,8 @@ pub fn parse_report(kind: &str, text: &str) -> Result<Value, String> {
     out["errors"] = json!(main.errors);
     out["warnings"] = json!(main.warnings);
     out["by_type"] = json!(main.by_type);
-    out["violations"] = json!(main.listed);
-    if main.errors + main.warnings > LIST_LIMIT {
-        out["truncated"] = json!(format!(
-            "Only the first {LIST_LIMIT} violations are listed."
-        ));
+    if main.count() > 0 && (listing.shows("errors") || listing.shows("warnings")) {
+        out["violations"] = main.table(limit);
     }
     Ok(out)
 }
@@ -521,6 +575,7 @@ pub fn finish(
     stdout: &str,
     stderr: &str,
     report_text: Option<&str>,
+    listing: &Listing,
 ) -> Value {
     let tail = |t: &str| {
         t.lines()
@@ -533,7 +588,7 @@ pub fn finish(
             .join("\n")
     };
     let mut out = match (&p.report, report_text) {
-        (Some(_), Some(text)) => parse_report(&p.kind, text)
+        (Some(_), Some(text)) => parse_report(&p.kind, text, listing)
             .unwrap_or_else(|e| json!({ "kind": p.kind, "passed": false, "summary": e })),
         (Some(_), None) => json!({
             "kind": p.kind, "passed": false,
@@ -670,22 +725,70 @@ mod tests {
             {"type":"clearance","severity":"error","description":"x","items":[],"excluded":true}],
           "unconnected_items":[{"type":"unconnected_items","severity":"error","description":"Missing connection","items":[]}],
           "schematic_parity":[]}"#;
-        let r = parse_report("drc", text).unwrap();
+        let r = parse_report("drc", text, &Listing::default()).unwrap();
         assert_eq!(r["errors"], 1);
         assert_eq!(r["warnings"], 1);
         assert_eq!(r["unconnected"]["count"], 1);
         assert_eq!(r["passed"], false);
-        assert_eq!(r["violations"][0]["items"][0]["at_mm"], json!([1, 2]));
+        assert_eq!(
+            r["violations"]["rows"][0],
+            json!([
+                ["Track [GND] @ 1, 2"],
+                "Clearance violation",
+                "error",
+                "clearance"
+            ])
+        );
         assert!(r["summary"].as_str().unwrap().contains("1 excluded"));
+    }
+
+    #[test]
+    fn report_lists_only_what_was_asked_for() {
+        let item = |severity: &str, net: &str, x: i32| {
+            json!({ "type": "clearance", "severity": severity, "description": "Too close",
+                "items": [{ "description": format!("Track [{net}]"), "pos": { "x": x, "y": 1 } }] })
+        };
+        let text = json!({
+            "violations": [item("warning", "A", 1), item("error", "A", 2), item("error", "B", 30)],
+            "unconnected_items": [item("error", "A", 5), item("error", "B", 40)],
+        })
+        .to_string();
+        let run = |show: &[&str], text_filter: &str, area, limit| {
+            let listing = Listing {
+                show: show.iter().map(|s| s.to_string()).collect(),
+                select: Select::new(text_filter, area, limit),
+            };
+            let r = parse_report("drc", &text, &listing).unwrap();
+            // The counts do not depend on what is listed.
+            assert_eq!(
+                (r["errors"].as_u64(), r["warnings"].as_u64()),
+                (Some(2), Some(1))
+            );
+            assert_eq!(r["unconnected"]["count"], 2);
+            r
+        };
+        let open = run(&["unconnected"], "", None, 1);
+        assert!(open.get("violations").is_none());
+        assert_eq!(open["unconnected"]["list"]["total"], 2);
+        assert_eq!(open["unconnected"]["list"]["shown"], 1);
+        // Errors come before warnings, so a short list keeps what matters.
+        let first = run(&[], "", None, 1);
+        assert_eq!(first["violations"]["rows"][0][2], "error");
+        let errors = run(&["errors"], "[b]", None, 9);
+        assert_eq!(errors["violations"]["total"], 1);
+        assert!(errors["unconnected"].get("list").is_none());
+        let near = run(&[], "", Some((0.0, 0.0, 10.0, 10.0)), 9);
+        assert_eq!(near["violations"]["total"], 2);
+        assert_eq!(near["unconnected"]["list"]["total"], 1);
     }
 
     #[test]
     fn erc_report_keeps_sheet_paths() {
         let text = r#"{"sheets":[{"path":"/","uuid_path":"/","violations":[]},
           {"path":"/Power/","uuid_path":"/a","violations":[{"type":"pin_not_connected","severity":"error","description":"Pin not connected","items":[]}]}]}"#;
-        let r = parse_report("erc", text).unwrap();
+        let r = parse_report("erc", text, &Listing::default()).unwrap();
         assert_eq!(r["errors"], 1);
-        assert_eq!(r["violations"][0]["sheet"], "/Power/");
+        assert_eq!(r["violations"]["rows"][0][4], "/Power/");
     }
 
     #[test]
@@ -697,7 +800,7 @@ mod tests {
             output: None,
             notes: vec![],
         };
-        let r = finish(&p, 3, "", "Failed to load board", None);
+        let r = finish(&p, 3, "", "Failed to load board", None, &Listing::default());
         assert_eq!(r["passed"], false);
         assert_eq!(r["stderr"], "Failed to load board");
     }

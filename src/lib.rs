@@ -24,14 +24,18 @@ pub mod sexpr;
 pub mod source;
 pub mod status;
 pub mod symlib;
+pub mod table;
 pub mod views;
 
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use compat::Version;
+use table::Select;
 
 type VersionTuple = (u32, u32, u32);
+/// Two corners of a part of the board, in mm.
+type Area = (f64, f64, f64, f64);
 
 /// Builds a status report from the facts the Python layer collected.
 #[pyfunction]
@@ -111,22 +115,28 @@ impl PyDesign {
         views::summary(&self.loaded).to_string()
     }
 
-    fn component(&self, reference: &str) -> Option<String> {
-        views::component(&self.loaded.design, reference).map(|v| v.to_string())
+    #[pyo3(signature = (reference, filter = "", limit = 200))]
+    fn component(&self, reference: &str, filter: &str, limit: usize) -> Option<String> {
+        let pins = Select::new(filter, None, limit);
+        views::component(&self.loaded.design, reference, &pins).map(|v| v.to_string())
     }
 
-    fn net(&self, name: &str) -> Option<String> {
-        views::net(&self.loaded.design, name).map(|v| v.to_string())
+    #[pyo3(signature = (name, filter = "", area = None, limit = 100))]
+    fn net(&self, name: &str, filter: &str, area: Option<Area>, limit: usize) -> Option<String> {
+        let pads = Select::new(filter, area, limit);
+        views::net(&self.loaded.design, name, &pads).map(|v| v.to_string())
     }
 
-    #[pyo3(signature = (filter = "", limit = 200))]
-    fn list_components(&self, filter: &str, limit: usize) -> String {
-        views::list_components(&self.loaded.design, filter, limit).to_string()
+    #[pyo3(signature = (filter = "", area = None, limit = 100))]
+    fn list_components(&self, filter: &str, area: Option<Area>, limit: usize) -> String {
+        let select = Select::new(filter, area, limit);
+        views::list_components(&self.loaded.design, &select).to_string()
     }
 
-    #[pyo3(signature = (filter = "", limit = 200))]
-    fn list_nets(&self, filter: &str, limit: usize) -> String {
-        views::list_nets(&self.loaded.design, filter, limit).to_string()
+    #[pyo3(signature = (filter = "", area = None, unrouted = false, limit = 100))]
+    fn list_nets(&self, filter: &str, area: Option<Area>, unrouted: bool, limit: usize) -> String {
+        let select = Select::new(filter, area, limit);
+        views::list_nets(&self.loaded.design, &select, unrouted).to_string()
     }
 
     /// Plans an edit against the board this design was read from. Takes and
@@ -138,9 +148,10 @@ impl PyDesign {
         }
     }
 
-    #[pyo3(signature = (severity = None))]
-    fn findings(&self, severity: Option<&str>) -> String {
-        views::findings(&self.loaded.design, severity).to_string()
+    #[pyo3(signature = (severity = None, filter = "", limit = 50))]
+    fn findings(&self, severity: Option<&str>, filter: &str, limit: usize) -> String {
+        let select = Select::new(filter, None, limit);
+        views::findings(&self.loaded.design, severity, &select).to_string()
     }
 }
 
@@ -210,21 +221,32 @@ fn prepare_check(
 
 /// Reads the result of a kicad-cli run started from `prepare_check`.
 #[pyfunction]
-#[pyo3(signature = (prepared, *, exit_code, stdout = String::new(), stderr = String::new(), report_text = None))]
+#[pyo3(signature = (prepared, *, exit_code, stdout = String::new(), stderr = String::new(), report_text = None, show = Vec::new(), filter = "", area = None, limit = None))]
+#[allow(clippy::too_many_arguments)]
 fn finish_check(
     prepared: &str,
     exit_code: i32,
     stdout: String,
     stderr: String,
     report_text: Option<String>,
+    show: Vec<String>,
+    filter: &str,
+    area: Option<Area>,
+    limit: Option<usize>,
 ) -> String {
     let v = serde_json::from_str(prepared).unwrap_or_default();
+    let limit = limit.unwrap_or(checks::LIST_LIMIT);
+    let listing = checks::Listing {
+        show,
+        select: Select::new(filter, area, limit),
+    };
     checks::finish(
         &checks::Prepared::from_json(&v),
         exit_code,
         &stdout,
         &stderr,
         report_text.as_deref(),
+        &listing,
     )
     .to_string()
 }

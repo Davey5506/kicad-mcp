@@ -7,12 +7,15 @@ use serde_json::{json, Value};
 
 use crate::board::{BBox, Board, Footprint};
 use crate::design::natural;
+use crate::table::num;
 
 const NM_PER_MM: f64 = 1_000_000.0;
 /// How close two points must be to count as touching, in mm.
 const TOUCH_MM: f64 = 0.001;
 /// Courtyard overlaps smaller than this, in mm², are ignored.
 const OVERLAP_MM2: f64 = 0.01;
+/// How many operations a preview spells out.
+const PREVIEW_LIMIT: usize = 60;
 
 fn nm(mm: f64) -> i64 {
     (mm * NM_PER_MM).round() as i64
@@ -34,7 +37,57 @@ impl Plan {
             "ops": self.ops,
             "warnings": self.warnings,
             "errors": self.errors,
+            "preview": self.preview(),
         })
+    }
+
+    /// The operations as short lines in mm, for the user to look over.
+    fn preview(&self) -> Vec<String> {
+        let mm = |v: &Value| num(v.as_f64().unwrap_or_default() / NM_PER_MM);
+        let line = |op: &Value| {
+            let name = s(op, "reference").unwrap_or("?");
+            match s(op, "op") {
+                Some("move") => format!(
+                    "{name} to {}, {} at {} deg{}",
+                    mm(&op["x_nm"]),
+                    mm(&op["y_nm"]),
+                    num(f(op, "rotation_deg").unwrap_or_default()),
+                    if op["flip"] == true {
+                        ", other side"
+                    } else {
+                        ""
+                    }
+                ),
+                Some("track") => format!(
+                    "track {}, {} to {}, {} on {}, {} wide",
+                    mm(&op["start"][0]),
+                    mm(&op["start"][1]),
+                    mm(&op["end"][0]),
+                    mm(&op["end"][1]),
+                    s(op, "layer").unwrap_or("?"),
+                    mm(&op["width_nm"])
+                ),
+                Some("via") => format!(
+                    "via at {}, {}, {} wide with a {} hole",
+                    mm(&op["x_nm"]),
+                    mm(&op["y_nm"]),
+                    mm(&op["diameter_nm"]),
+                    mm(&op["drill_nm"])
+                ),
+                Some("lock") if op["locked"] == true => format!("lock {name}"),
+                Some("lock") => format!("unlock {name}"),
+                Some("delete") => format!(
+                    "delete {} items",
+                    op["uuids"].as_array().map_or(0, Vec::len)
+                ),
+                other => other.unwrap_or("?").to_string(),
+            }
+        };
+        let mut lines: Vec<String> = self.ops.iter().take(PREVIEW_LIMIT).map(line).collect();
+        if self.ops.len() > PREVIEW_LIMIT {
+            lines.push(format!("and {} more", self.ops.len() - PREVIEW_LIMIT));
+        }
+        lines
     }
 }
 
@@ -602,6 +655,10 @@ mod tests {
             .iter()
             .any(|w| w.contains("outside the board outline")));
         assert_eq!(p.ops[0]["flip"], true);
+        assert_eq!(
+            p.to_json()["preview"][0],
+            "R1 to 40, 5 at 0 deg, other side"
+        );
     }
 
     #[test]
@@ -627,6 +684,10 @@ mod tests {
         );
         assert!(ok.errors.is_empty(), "{:?}", ok.errors);
         assert_eq!(ok.ops.len(), 2);
+        assert_eq!(
+            ok.to_json()["preview"][1],
+            "track 19, 10 to 20, 11 on F.Cu, 0.25 wide"
+        );
         assert!(ok.warnings.is_empty(), "{:?}", ok.warnings);
         let short = plan(
             &b,
@@ -644,6 +705,7 @@ mod tests {
     fn delete_routing_collects_tracks_and_vias() {
         let p = plan(&board(), &json!({"kind": "delete_routing", "net": "B"}));
         assert_eq!(p.ops[0]["uuids"], json!(["t1", "v1"]));
+        assert_eq!(p.to_json()["preview"], json!(["delete 2 items"]));
         let none = plan(&board(), &json!({"kind": "delete_routing", "net": "A"}));
         assert!(!none.errors.is_empty());
     }

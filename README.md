@@ -35,11 +35,11 @@ what they draw. They have not been tried on Windows or with KiCad 9.
 | --- | --- |
 | `status` | Says whether KiCad is reachable, what is open and what this version supports. |
 | `design_snapshot` | Summarizes the schematic and live board: size, layers, parts, nets and every place they disagree. Claude reads this first. |
-| `get_component` | One part as the schematic and board see it, with its pins, nets and position. |
-| `get_net` | One net: schematic pins and labels, board pads, tracks, vias and zones. |
-| `list_components` | Parts with value, footprint and position, filtered by text. |
-| `list_nets` | Nets with pin counts and copper, filtered by text. |
-| `design_findings` | Every schematic and board mismatch, by severity. |
+| `get_component` | One part as the schematic and board see it: position, and each pin's net and pad position. |
+| `get_net` | One net: tracks, vias, zones and labels, and each pad's position, size and layers. |
+| `list_components` | Parts with value, footprint and position, filtered by text or board area. |
+| `list_nets` | Nets with pin counts and copper, filtered by text or board area, or only those with no copper yet. |
+| `design_findings` | Schematic and board mismatches, by severity or text. |
 | `move_footprints` | Move, rotate or flip parts, by absolute position or by an offset. |
 | `arrange_footprints` | Lay parts out in a grid, row or column. |
 | `add_tracks` | Route a net as straight segments through given points. |
@@ -53,7 +53,7 @@ what they draw. They have not been tried on Windows or with KiCad 9.
 | `apply_autoroute` | Put the result on the live board, as one step to undo. |
 | `cancel_autoroute` | Stop the autorouter. |
 | `save_board` | Save the live board to its file. |
-| `run_drc` | KiCad's design rule check on the live board, unsaved edits included, with schematic parity. |
+| `run_drc` | KiCad's design rule check on the live board, unsaved edits included, with schematic parity. Can list only the open connections, one area or one net. |
 | `run_erc` | KiCad's electrical rules check on the saved schematic, of the open project or another. |
 | `search_symbols` | Finds symbols in the installed and project libraries. |
 | `get_symbol` | One symbol's pins, units, default footprint and datasheet. |
@@ -63,6 +63,9 @@ what they draw. They have not been tried on Windows or with KiCad 9.
 | `undo_schematic_edit` | Takes back the last schematic edits, one at a time. |
 | `view_schematic` | A picture of a sheet, drawn by KiCad. |
 | `export_fabrication` | Gerbers, drill, placement CSV, BOM and STEP into `fab/` or a chosen folder. |
+
+Lists come back as column names and rows, and say how many rows there are in
+all, so a large board does not fill Claude's context.
 
 The server reads the design as soon as it starts and keeps that copy until
 `design_snapshot` is called with `refresh=true`.
@@ -126,7 +129,8 @@ DRC and exports read the live board: the core writes it, with the project
 settings, custom rules, library tables and schematics, into a temporary folder
 and runs the `kicad-cli` that ships with the running KiCad there. ERC and the
 BOM read the saved schematic. The core reads the JSON reports back into a short
-summary with the first 100 violations.
+summary that counts everything and lists the first 25 of each kind of
+problem, errors first, unless asked for more.
 
 ## How schematics are drawn
 

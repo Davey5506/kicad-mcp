@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 
 use crate::schematic::{self, LibSymbol};
 use crate::sexpr::{self, item_spans, quote, Node};
+use crate::table::table;
 
 /// Where this computer keeps KiCad and its settings.
 #[derive(Debug, Clone, Default)]
@@ -705,16 +706,20 @@ pub fn describe(s: &Loaded) -> Value {
                 .filter(|p| p.unit == u && p.body_style <= 1)
                 .collect();
             pins.sort_by_key(|p| crate::netlist::natural_key("", &p.number));
-            let pins: Vec<Value> = pins
+            let pins: Vec<Vec<Value>> = pins
                 .into_iter()
                 .map(|p| {
-                    let mut v = json!({ "number": p.number, "name": p.name, "type": p.kind, "side": side(p.angle) });
-                    if p.hidden {
-                        v["hidden"] = json!(true);
-                    }
-                    v
+                    vec![
+                        json!(p.number),
+                        json!(p.name),
+                        json!(p.kind),
+                        json!(side(p.angle)),
+                        if p.hidden { json!(true) } else { Value::Null },
+                    ]
                 })
                 .collect();
+            let count = pins.len();
+            let pins = table(&["number", "name", "type", "side", "hidden"], pins, count);
             json!({ "unit": if u == 0 { json!("all") } else { json!(u) }, "pins": pins })
         })
         .collect();
@@ -827,7 +832,7 @@ pub mod tests {
         let subs: Vec<_> = s.node.children("symbol").filter_map(|c| c.arg(0)).collect();
         assert_eq!(subs, ["Reg-3.3_0_1", "Reg-3.3_1_1"]);
         assert_eq!(s.symbol.pins.len(), 3);
-        assert_eq!(describe(&s)["units"][0]["pins"][1]["side"], "bottom");
+        assert_eq!(describe(&s)["units"][0]["pins"]["rows"][1][3], "bottom");
         assert!(load(&libs, "Power_IC:reg").unwrap_err().contains("Reg"));
         assert!(load(&libs, "Nope:R")
             .unwrap_err()

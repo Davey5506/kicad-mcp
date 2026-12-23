@@ -134,6 +134,9 @@ impl Context {
     }
 }
 
+/// What a pin marked as unused shows instead of a net.
+const NO_CONNECT: &str = "(no connect)";
+
 fn read(root: &Path, sheet: Option<&str>, references: &[String]) -> Result<Value, String> {
     let project = netlist::load(root)?;
     let (name, paths) = draw::find_sheet(&project, sheet)?;
@@ -158,20 +161,20 @@ fn read(root: &Path, sheet: Option<&str>, references: &[String]) -> Result<Value
         .take(150)
         .map(|p| {
             let sym = file.symbols.iter().find(|s| s.uuid == p.uuid);
-            let pins: Vec<Value> = p
+            let pins: Vec<Vec<Value>> = p
                 .pins
                 .iter()
                 .map(|x| {
                     let id = nets.get(&(p.reference.clone(), x.number.clone()));
-                    let mut v =
-                        json!({ "number": x.number, "net": id.map(|&i| &net.nets[i].name) });
-                    if !x.name.is_empty() && x.name != "~" {
-                        v["name"] = json!(x.name);
+                    let name = Some(&x.name).filter(|n| !n.is_empty() && *n != "~");
+                    let mut net = id.map(|&i| net.nets[i].name.as_str());
+                    // A marked pin that is on a net all the same shows the net.
+                    if scene.no_connects.contains(&x.at)
+                        && net.is_none_or(|n| n.starts_with("unconnected-("))
+                    {
+                        net = Some(NO_CONNECT);
                     }
-                    if scene.no_connects.contains(&x.at) {
-                        v["no_connect"] = json!(true);
-                    }
-                    v
+                    vec![json!(x.number), json!(name), json!(net)]
                 })
                 .collect();
             let mut v = json!({
@@ -203,6 +206,7 @@ fn read(root: &Path, sheet: Option<&str>, references: &[String]) -> Result<Value
         "paper": file.paper,
         "sheets": sheets,
         "part_count": parts.len(),
+        "pin_columns": ["number", "name", "net"],
         "parts": shown,
         "open_in_kicad": schfile::is_open(root),
     });

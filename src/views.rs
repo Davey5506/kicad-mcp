@@ -1,19 +1,29 @@
 //! The JSON views of a design that the MCP tools return.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{json, Value};
 
-use crate::board::Footprint;
-use crate::design::{natural, Design, Finding, Part, Severity};
+use crate::board::Pad;
+use crate::design::{auto_named, natural, Design, Finding, Part, Severity};
+use crate::netlist::{Net, NetNode};
 use crate::project::Loaded;
+use crate::table::{num, table, Select};
+
+/// Longest finding the snapshot and part views show; `findings` gives all of it.
+const MESSAGE_CHARS: usize = 300;
 
 fn round(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
-fn finding(f: &Finding) -> Value {
-    json!({ "severity": f.severity.as_str(), "kind": f.kind, "message": f.message })
+/// A finding with a very long message cut; `findings` has the whole text.
+fn short_finding(f: &Finding) -> Value {
+    let mut message: String = f.message.chars().take(MESSAGE_CHARS).collect();
+    if message.len() < f.message.len() {
+        message.push_str("... (see design_findings)");
+    }
+    json!({ "severity": f.severity.as_str(), "kind": f.kind, "message": message })
 }
 
 /// Letters at the start of a reference, such as `R` in `R12`.
@@ -49,15 +59,15 @@ pub fn summary(l: &Loaded) -> Value {
         .findings
         .iter()
         .filter(|f| f.severity != Severity::Info)
-        .take(25)
-        .map(finding)
+        .take(15)
+        .map(short_finding)
         .collect();
     let notes: Vec<Value> = d
         .findings
         .iter()
         .filter(|f| f.severity == Severity::Info)
-        .take(10)
-        .map(finding)
+        .take(5)
+        .map(short_finding)
         .collect();
     json!({
         "files": {
@@ -105,35 +115,136 @@ pub fn summary(l: &Loaded) -> Value {
     })
 }
 
-fn footprint_json(f: &Footprint) -> Value {
-    json!({
-        "reference": f.reference,
-        "footprint": f.footprint,
-        "value": f.value,
-        "layer": f.layer,
-        "x_mm": f.x, "y_mm": f.y, "rotation_deg": f.rotation,
-        "locked": f.locked, "smd": f.smd, "dnp": f.dnp,
-        "pads": f.pads.iter().map(|p| json!({ "pad": p.number, "net": p.net })).collect::<Vec<_>>(),
-    })
+/// Net name, pin name and pin type of every schematic pin, by reference and number.
+fn schematic_pins(d: &Design) -> HashMap<(&str, &str), (&Net, &NetNode)> {
+    d.netlist
+        .iter()
+        .flat_map(|n| &n.nets)
+        .flat_map(|net| {
+            net.nodes
+                .iter()
+                .map(move |x| ((x.reference.as_str(), x.pin.as_str()), (net, x)))
+        })
+        .collect()
 }
 
-pub fn component(d: &Design, reference: &str) -> Option<Value> {
+fn text(s: &str) -> Value {
+    if s.is_empty() || s == "~" {
+        Value::Null
+    } else {
+        json!(s)
+    }
+}
+
+const PAD_COLUMNS: [&str; 6] = [
+    "x_mm",
+    "y_mm",
+    "width_mm",
+    "height_mm",
+    "angle_deg",
+    "layers",
+];
+
+/// Where a pad is and how large, in board coordinates, for `PAD_COLUMNS`. Width is
+/// along X; only a pad at an odd angle keeps its own axes and says the angle.
+fn pad_cells(pad: Option<&Pad>) -> [Value; 6] {
+    let Some(p) = pad else {
+        return Default::default();
+    };
+    let turn = p.angle.rem_euclid(180.0);
+    let (w, h, angle) = if turn.abs() < 1e-6 || (180.0 - turn).abs() < 1e-6 {
+        (p.size.0, p.size.1, Value::Null)
+    } else if (turn - 90.0).abs() < 1e-6 {
+        (p.size.1, p.size.0, Value::Null)
+    } else {
+        (p.size.0, p.size.1, num(turn))
+    };
+    let copper: Vec<&str> = p
+        .layers
+        .iter()
+        .map(String::as_str)
+        .filter(|l| l.ends_with(".Cu"))
+        .collect();
+    let layers = if copper.contains(&"*.Cu") {
+        "all".to_string()
+    } else {
+        copper.join(" ")
+    };
+    [
+        num(p.at.0),
+        num(p.at.1),
+        num(w),
+        num(h),
+        angle,
+        json!(layers),
+    ]
+}
+
+/// Paste and mask openings are pads too, but nothing connects to them.
+fn has_copper(p: &Pad) -> bool {
+    p.layers.is_empty() || p.layers.iter().any(|l| l.ends_with(".Cu"))
+}
+
+/// A schematic net name worth showing beside the board's: a real difference, not
+/// two names that KiCad made up.
+fn other_name(schematic: &str, board: &str) -> Value {
+    if schematic == board || (auto_named(schematic) && auto_named(board)) {
+        Value::Null
+    } else {
+        json!(schematic)
+    }
+}
+
+/// One part. `pins` picks pins by number, name or net.
+pub fn component(d: &Design, reference: &str, pins: &Select) -> Option<Value> {
     let part = d.parts.get(reference).or_else(|| {
         d.parts
             .values()
             .find(|p| p.reference.eq_ignore_ascii_case(reference))
     })?;
-    let pins: Vec<Value> = d
-        .netlist
-        .iter()
-        .flat_map(|n| n.nets.iter())
-        .flat_map(|net| {
-            net.nodes
-                .iter()
-                .filter(|x| x.reference == part.reference)
-                .map(move |x| json!({ "pin": x.pin, "name": x.pin_name, "type": x.pin_type, "net": net.name }))
-        })
-        .collect();
+    // A second footprint with a used reference is not the schematic's part.
+    let mut nodes: BTreeMap<&str, (&Net, &NetNode)> = BTreeMap::new();
+    if part.schematic.is_some() {
+        for net in d.netlist.iter().flat_map(|n| &n.nets) {
+            for x in net.nodes.iter().filter(|x| x.reference == part.reference) {
+                nodes.insert(x.pin.as_str(), (net, x));
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    let mut add = |number: &str, node: Option<&(&Net, &NetNode)>, pad: Option<&Pad>| {
+        let (name, kind, schematic) = node.map_or(("", "", ""), |(net, x)| {
+            (x.pin_name.as_str(), x.pin_type.as_str(), net.name.as_str())
+        });
+        let net = pad.map_or(schematic, |p| p.net.as_str());
+        if !pins.matches([number, name, net, schematic]) {
+            return;
+        }
+        let mut row = vec![json!(number), text(name), text(kind), text(net)];
+        row.extend(pad_cells(pad));
+        row.push(if node.is_some() {
+            other_name(schematic, net)
+        } else {
+            Value::Null
+        });
+        rows.push(row);
+    };
+    let mut on_board = HashSet::new();
+    for p in part.board.iter().flat_map(|f| &f.pads) {
+        on_board.insert(p.number.as_str());
+        if has_copper(p) {
+            add(&p.number, nodes.get(p.number.as_str()), Some(p));
+        }
+    }
+    for (number, node) in &nodes {
+        if !on_board.contains(number) {
+            add(number, Some(node), None);
+        }
+    }
+    let mut columns = vec!["pin", "name", "type", "net"];
+    columns.extend(PAD_COLUMNS);
+    columns.push("schematic_net");
+
     let needle = format!("{} ", part.reference);
     let findings: Vec<Value> = d
         .findings
@@ -141,99 +252,216 @@ pub fn component(d: &Design, reference: &str) -> Option<Value> {
         .filter(|f| {
             f.message.starts_with(&needle) || f.message.contains(&format!("{}.", part.reference))
         })
-        .map(finding)
+        .take(10)
+        .map(short_finding)
         .collect();
-    Some(json!({
+    let mut out = json!({
         "reference": part.reference,
-        "schematic": part.schematic.as_ref().map(|c| json!({
-            "value": c.value, "footprint": c.footprint, "lib_id": c.lib_id, "sheet": c.sheet,
-            "fields": c.fields.iter().cloned().collect::<BTreeMap<_, _>>(),
-            "dnp": c.dnp, "in_bom": c.in_bom, "on_board": c.on_board,
-        })),
-        "board": part.board.as_ref().map(footprint_json),
-        "pins": pins,
-        "findings": findings,
-    }))
+        "schematic": part.schematic.as_ref().map(|c| {
+            let mut v = json!({
+                "value": c.value, "footprint": c.footprint, "lib_id": c.lib_id, "sheet": c.sheet,
+                "fields": c.fields.iter()
+                    .filter(|(k, x)| !text(x).is_null() && !matches!(k.as_str(), "Reference" | "Value" | "Footprint")).cloned().collect::<BTreeMap<_, _>>(),
+            });
+            flag(&mut v, "dnp", c.dnp);
+            flag(&mut v, "not_in_bom", !c.in_bom);
+            flag(&mut v, "not_on_board", !c.on_board);
+            v
+        }),
+        "board": part.board.as_ref().map(|f| {
+            let mut v = json!({
+                "footprint": f.footprint, "value": f.value, "layer": f.layer,
+                "x_mm": num(f.x), "y_mm": num(f.y), "rotation_deg": num(f.rotation),
+            });
+            flag(&mut v, "locked", f.locked);
+            flag(&mut v, "dnp", f.dnp);
+            v
+        }),
+        "pins": table(&columns, rows, pins.limit),
+    });
+    if !findings.is_empty() {
+        out["findings"] = json!(findings);
+    }
+    Some(out)
 }
 
-pub fn net(d: &Design, name: &str) -> Option<Value> {
+/// Adds a flag only when it is set.
+fn flag(v: &mut Value, key: &str, on: bool) {
+    if on {
+        v[key] = json!(true);
+    }
+}
+
+/// One net. `pads` picks pads by part, pin name or area.
+pub fn net(d: &Design, name: &str, pads: &Select) -> Option<Value> {
     let v = d.nets.get(name)?;
-    Some(json!({
-        "name": v.name,
-        "schematic": v.schematic.as_ref().map(|n| json!({
-            "pins": n.nodes.iter().map(|x| json!({ "ref": x.reference, "pin": x.pin, "name": x.pin_name, "type": x.pin_type })).collect::<Vec<_>>(),
-            "labels": n.labels,
-            "no_connect": n.no_connect,
-        })),
-        "board": {
-            "pads": v.board_pads.iter().map(|(r, p)| format!("{r}.{p}")).collect::<Vec<_>>(),
-            "tracks": v.track_count,
-            "track_length_mm": round(v.track_length_mm),
-            "vias": v.via_count,
-            "zone_layers": v.zone_layers,
-        },
-    }))
-}
-
-fn matches(filter: &str, fields: &[&str]) -> bool {
-    let f = filter.to_ascii_lowercase();
-    f.is_empty() || fields.iter().any(|s| s.to_ascii_lowercase().contains(&f))
-}
-
-pub fn list_components(d: &Design, filter: &str, limit: usize) -> Value {
-    let rows: Vec<Value> = sorted_parts(d)
+    let pins = schematic_pins(d);
+    let mut found: Vec<(&str, &str, Option<&Pad>, Option<&NetNode>)> = Vec::new();
+    for part in d.parts.values() {
+        for p in part
+            .board
+            .iter()
+            .flat_map(|f| &f.pads)
+            .filter(|p| has_copper(p))
+        {
+            let node = part
+                .schematic
+                .as_ref()
+                .and_then(|_| pins.get(&(part.reference.as_str(), p.number.as_str())));
+            // Pads the schematic puts on this net count too, whatever the board calls it.
+            if p.net == name || node.is_some_and(|(n, _)| n.name == name) {
+                found.push((&part.reference, &p.number, Some(p), node.map(|x| x.1)));
+            }
+        }
+    }
+    let seen: HashSet<(&str, &str)> = found.iter().map(|x| (x.0, x.1)).collect();
+    for x in v.schematic.iter().flat_map(|n| &n.nodes) {
+        if !seen.contains(&(x.reference.as_str(), x.pin.as_str())) {
+            found.push((&x.reference, &x.pin, None, Some(x)));
+        }
+    }
+    found.retain(|(r, _, pad, node)| {
+        pads.matches([*r, node.map_or("", |n| n.pin_name.as_str())])
+            && pads.inside(pad.map(|p| p.at))
+    });
+    found.sort_by_cached_key(|x| (natural(x.0), natural(x.1)));
+    let rows = found
         .into_iter()
-        .filter(|p| {
-            let (v, fp) = match (&p.schematic, &p.board) {
-                (Some(c), _) => (c.value.as_str(), c.footprint.as_str()),
-                (None, Some(f)) => (f.value.as_str(), f.footprint.as_str()),
-                _ => ("", ""),
-            };
-            matches(filter, &[&p.reference, v, fp])
+        .map(|(r, number, pad, node)| {
+            let mut row = vec![
+                json!(format!("{r}.{number}")),
+                text(node.map_or("", |n| &n.pin_name)),
+                text(node.map_or("", |n| &n.pin_type)),
+            ];
+            row.extend(pad_cells(pad));
+            row.push(match pad {
+                Some(p) if p.net.is_empty() => json!("none"),
+                Some(p) => other_name(&p.net, name),
+                None => Value::Null,
+            });
+            row
         })
-        .map(|p| {
-            json!({
-                "reference": p.reference,
-                "value": p.schematic.as_ref().map(|c| c.value.as_str()).or(p.board.as_ref().map(|f| f.value.as_str())),
-                "footprint": p.board.as_ref().map(|f| f.footprint.as_str()).or(p.schematic.as_ref().map(|c| c.footprint.as_str())),
-                "sheet": p.schematic.as_ref().map(|c| c.sheet.as_str()),
-                "on_board": p.board.is_some(),
-                "layer": p.board.as_ref().map(|f| f.layer.as_str()),
-                "x_mm": p.board.as_ref().map(|f| f.x),
-                "y_mm": p.board.as_ref().map(|f| f.y),
-                "rotation_deg": p.board.as_ref().map(|f| f.rotation),
+        .collect();
+    let mut columns = vec!["pad", "name", "type"];
+    columns.extend(PAD_COLUMNS);
+    columns.push("board_net");
+    let mut out = json!({
+        "name": v.name,
+        "in_schematic": v.schematic.is_some(),
+        "tracks": v.track_count,
+        "track_length_mm": round(v.track_length_mm),
+        "vias": v.via_count,
+        "zone_layers": v.zone_layers,
+        "pads": table(&columns, rows, pads.limit),
+    });
+    if let Some(n) = &v.schematic {
+        if !n.labels.is_empty() {
+            out["labels"] = json!(n.labels);
+        }
+        flag(&mut out, "no_connect", n.no_connect);
+    }
+    Some(out)
+}
+
+pub fn list_components(d: &Design, select: &Select) -> Value {
+    let rows = sorted_parts(d)
+        .into_iter()
+        .filter_map(|p| {
+            let (s, b) = (p.schematic.as_ref(), p.board.as_ref());
+            let value = s.map(|c| &c.value).or(b.map(|f| &f.value))?;
+            let footprint = b.map(|f| &f.footprint).or(s.map(|c| &c.footprint))?;
+            // The schematic's footprint can differ from the one on the board; match either.
+            let wanted = s.map_or("", |c| c.footprint.as_str());
+            let shown = select.matches([p.reference.as_str(), value, footprint, wanted])
+                && select.inside(b.map(|f| (f.x, f.y)));
+            shown.then(|| {
+                vec![
+                    json!(p.reference),
+                    text(value),
+                    text(footprint),
+                    json!(s.map(|c| &c.sheet)),
+                    json!(b.map(|f| &f.layer)),
+                    json!(b.map(|f| num(f.x))),
+                    json!(b.map(|f| num(f.y))),
+                    json!(b.map(|f| num(f.rotation))),
+                ]
             })
         })
         .collect();
-    let total = rows.len();
-    json!({ "total": total, "shown": total.min(limit), "components": rows.into_iter().take(limit).collect::<Vec<_>>() })
+    let columns = [
+        "reference",
+        "value",
+        "footprint",
+        "sheet",
+        "layer",
+        "x_mm",
+        "y_mm",
+        "rotation_deg",
+    ];
+    table(&columns, rows, select.limit)
 }
 
-pub fn list_nets(d: &Design, filter: &str, limit: usize) -> Value {
-    let rows: Vec<Value> = d
+/// The nets. `unrouted` keeps those with at least two pads and no copper yet.
+pub fn list_nets(d: &Design, select: &Select, unrouted: bool) -> Value {
+    let in_area: Option<HashSet<&str>> = select.area.map(|_| {
+        let pads = d.board.footprints.iter().flat_map(|f| &f.pads);
+        pads.filter(|p| select.inside([p.at]))
+            .map(|p| p.net.as_str())
+            .collect()
+    });
+    let mut unconnected = 0;
+    let rows = d
         .nets
         .values()
-        .filter(|v| matches(filter, &[&v.name]))
+        .filter(|v| select.matches([v.name.as_str()]))
+        .filter(|v| in_area.as_ref().is_none_or(|a| a.contains(v.name.as_str())))
+        .filter(|v| {
+            let copper = v.track_count + v.via_count + v.zone_layers.len();
+            !unrouted || (v.board_pads.len() > 1 && copper == 0)
+        })
+        .filter(|v| {
+            // KiCad gives every unused pin a net of its own; leave those out unless asked for.
+            let hide = v.name.starts_with("unconnected-(") && !select.text.contains("unconnected");
+            unconnected += usize::from(hide);
+            !hide
+        })
         .map(|v| {
-            json!({
-                "name": v.name,
-                "pins": v.schematic.as_ref().map_or(v.board_pads.len(), |n| n.nodes.len()),
-                "tracks": v.track_count,
-                "vias": v.via_count,
-                "zones": !v.zone_layers.is_empty(),
-            })
+            vec![
+                json!(v.name),
+                json!(v
+                    .schematic
+                    .as_ref()
+                    .map_or(v.board_pads.len(), |n| n.nodes.len())),
+                json!(v.track_count),
+                json!(v.via_count),
+                json!(!v.zone_layers.is_empty()),
+            ]
         })
         .collect();
-    let total = rows.len();
-    json!({ "total": total, "shown": total.min(limit), "nets": rows.into_iter().take(limit).collect::<Vec<_>>() })
+    let mut out = table(
+        &["net", "pins", "tracks", "vias", "zone"],
+        rows,
+        select.limit,
+    );
+    if unconnected > 0 {
+        out["unconnected_pins_left_out"] = json!(unconnected);
+    }
+    out
 }
 
-pub fn findings(d: &Design, severity: Option<&str>) -> Value {
-    let rows: Vec<Value> = d
+pub fn findings(d: &Design, severity: Option<&str>, select: &Select) -> Value {
+    let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
+    let rows = d
         .findings
         .iter()
         .filter(|f| severity.is_none_or(|s| s == f.severity.as_str()))
-        .map(finding)
+        .filter(|f| select.matches([f.kind, f.message.as_str()]))
+        .map(|f| {
+            *kinds.entry(f.kind).or_default() += 1;
+            vec![json!(f.message), json!(f.severity.as_str()), json!(f.kind)]
+        })
         .collect();
-    json!({ "total": rows.len(), "findings": rows })
+    let mut out = table(&["message", "severity", "kind"], rows, select.limit);
+    out["by_kind"] = json!(kinds);
+    out
 }

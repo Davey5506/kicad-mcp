@@ -59,7 +59,7 @@ pub struct Design {
     pub findings: Vec<Finding>,
 }
 
-fn auto_named(net: &str) -> bool {
+pub fn auto_named(net: &str) -> bool {
     net.starts_with("Net-(") || net.starts_with("unconnected-(")
 }
 

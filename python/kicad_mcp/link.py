@@ -96,6 +96,20 @@ def _zone(op: dict[str, Any]) -> Any:
     return z
 
 
+def _flip(board: Any, fp: Any, op: dict[str, Any]) -> Any:
+    """Flips a footprint and returns it as KiCad has it now. Do not go on with `fp`: kipy
+    keeps its old pads and graphics, and the next update would write them back."""
+    name = op.get("reference", op["uuid"])
+    try:
+        flipped = board.flip_items(fp)
+    except Exception as exc:
+        # Changing fp.layer instead leaves the pads on the old copper layer.
+        raise RuntimeError(f"could not flip {name} (flipping needs KiCad 10.0.6 or newer): {exc}") from exc
+    if not flipped:
+        raise RuntimeError(f"KiCad did not flip {name}")
+    return flipped[0]
+
+
 def apply_ops(board: Any, ops: list[dict[str, Any]]) -> dict[str, int]:
     """Carries out a plan from the Rust core on a kipy board, inside a commit
     the caller opened. Each op already holds KiCad's units and ids."""
@@ -122,15 +136,7 @@ def apply_ops(board: Any, ops: list[dict[str, Any]]) -> dict[str, int]:
         if kind == "move":
             fp = items[op["uuid"]]
             if op.get("flip"):
-                if hasattr(board, "flip_items"):
-                    try:
-                        board.flip_items(fp)
-                    except Exception:
-                        # KiCad before 10.0.6 has no flip call; moving the
-                        # footprint to the other copper layer flips it.
-                        fp.layer = _layer("B.Cu" if fp.layer == _layer("F.Cu") else "F.Cu")
-                else:
-                    fp.layer = _layer("B.Cu" if fp.layer == _layer("F.Cu") else "F.Cu")
+                fp = _flip(board, fp, op)
                 done["flipped"] += 1
             fp.position = Vector2.from_xy(op["x_nm"], op["y_nm"])
             fp.orientation = Angle.from_degrees(op["rotation_deg"])

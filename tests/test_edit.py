@@ -155,6 +155,93 @@ def test_apply_ops_stops_when_a_part_is_gone():
         apply_ops(FakeBoard({}), [{"op": "lock", "uuid": "x", "reference": "R5", "locked": True}])
 
 
+class FlipClient:
+    """Answers FlipItems the way KiCad does: with the part as it is after the flip."""
+
+    def __init__(self, flipped=None):
+        self.flipped = flipped
+        self.sent = []
+
+    def send(self, command, response_type):
+        from google.protobuf.any_pb2 import Any
+        from kipy.proto.common.commands import editor_commands_pb2 as editor
+
+        self.sent.append(command)
+        response = response_type()
+        if type(command).__name__ == "FlipItems":
+            result = response.flipped_items.add()
+            if self.flipped is None:
+                result.status.code = editor.ItemStatusCode.ISC_NONEXISTENT
+            else:
+                result.status.code = editor.ItemStatusCode.ISC_OK
+                packed = Any()
+                packed.Pack(self.flipped.proto)
+                result.item.CopyFrom(packed)
+        return response
+
+
+def _part(layer, pad_x):
+    from kipy.board_types import Pad
+    from kipy.geometry import Vector2
+
+    fp = _footprint("u1")
+    fp.layer = layer
+    pad = Pad()
+    pad.position = Vector2.from_xy(pad_x, 0)
+    fp.definition.items = [pad]
+    return fp
+
+
+def _flip_board(monkeypatch, flipped):
+    from kipy.board import Board
+    from kipy.proto.board.board_types_pb2 import BoardLayer
+    from kipy.proto.common.types import DocumentSpecifier
+
+    client = FlipClient(flipped)
+    board = Board(client, DocumentSpecifier())
+    monkeypatch.setattr(board, "get_items_by_id", lambda ids: [_part(BoardLayer.BL_F_Cu, 1_000_000)])
+    return board, client
+
+
+FLIP = {"op": "move", "uuid": "u1", "reference": "R1", "x_nm": 5_000_000, "y_nm": 0, "rotation_deg": 0.0, "flip": True}
+
+
+def test_flip_and_move_carries_the_flipped_pads(monkeypatch):
+    from kipy.board_types import FootprintInstance
+    from kipy.proto.board.board_types_pb2 import BoardLayer, FootprintInstance as Proto
+
+    # The flip mirrors the pad from x = 1 mm to x = -1 mm; the move then adds 5 mm.
+    board, client = _flip_board(monkeypatch, _part(BoardLayer.BL_B_Cu, -1_000_000))
+    assert apply_ops(board, [FLIP]) == {"moved": 1, "flipped": 1}
+    sent = Proto()
+    client.sent[-1].items[0].Unpack(sent)
+    fp = FootprintInstance(sent)
+    assert fp.layer == BoardLayer.BL_B_Cu and fp.position.x == 5_000_000
+    assert [pad.position.x for pad in fp.definition.items] == [4_000_000]
+
+
+def test_flip_that_kicad_refuses_is_an_error(monkeypatch):
+    board, client = _flip_board(monkeypatch, None)
+    with pytest.raises(RuntimeError, match="did not flip R1"):
+        apply_ops(board, [FLIP])
+    assert [type(c).__name__ for c in client.sent] == ["FlipItems"]
+
+
+def test_flip_without_kicad_support_is_an_error(monkeypatch):
+    from kipy.errors import ApiError
+
+    board, client = _flip_board(monkeypatch, None)
+
+    def no_handler(command, response_type):
+        client.sent.append(command)
+        raise ApiError("no handler available")
+
+    monkeypatch.setattr(client, "send", no_handler)
+    with pytest.raises(RuntimeError, match="needs KiCad 10.0.6 or newer"):
+        apply_ops(board, [FLIP])
+    assert [type(c).__name__ for c in client.sent] == ["FlipItems"]
+
+
 def test_drc_runs_cli_on_staged_live_board(monkeypatch):
     seen = {}
 

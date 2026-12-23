@@ -119,8 +119,8 @@ To rerun that check, see `tests/demo_projects.rs`.
 
 Edits are not saved until `save_board` runs. The track checks look at the
 points you give, not the whole path between them, so run `run_drc` after
-routing. On KiCad 10.0.6 and newer, flips use KiCad's own flip call; on older
-versions the part is moved to the other copper layer.
+routing. Flipping a part needs KiCad 10.0.6 or newer; on older versions the edit
+is refused and nothing changes.
 
 DRC and exports read the live board: the core writes it, with the project
 settings, custom rules, library tables and schematics, into a temporary folder

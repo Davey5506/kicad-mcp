@@ -1,12 +1,15 @@
-"""Autorouter tools, with a small script standing in for KiCadRoutingTools."""
+"""Autorouter tools, with small scripts standing in for the routers."""
 
 import hashlib
 import io
 import json
+import os
 import subprocess
 import sys
+import tarfile
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from kipy.proto.board.board_types_pb2 import ZoneConnectionStyle
@@ -37,11 +40,33 @@ def home(tmp_path, monkeypatch):
 
 
 def fake_router(home, sleep=0):
-    plan = json.loads(_core.router_install_plan(str(home), sys.platform, "x86_64"))
+    plan = json.loads(_core.router_install_plan("kicad_routing_tools", str(home), sys.platform, "x86_64"))
     subprocess.run([sys.executable, "-m", "venv", "--without-pip", plan["env"]], check=True)
     script = Path(plan["dir"], "plugins", "py_router", "autoroute.py")
     script.parent.mkdir(parents=True)
     script.write_text(ROUTER.replace("SLEEP", str(sleep)))
+    Path(plan["ready"]).write_text("x")
+
+
+VULCANS = f"""#!{sys.executable}
+import os, sys
+args = dict(zip(sys.argv[4::2], sys.argv[5::2]))
+assert sys.argv[1:4] == ["--headless", "--mode", "route"], sys.argv
+assert not os.path.exists(args["--kicad-ipc"])  # or it would write to the open board
+assert os.path.dirname(os.environ["VULCANS_MEM_LOG"]) == os.path.dirname(args["--output"])
+text = open(args["--input"], encoding="utf-8").read().rstrip()
+assert text.count("(footprint ") == text.count("(locked yes)")
+print("  [Router] Pass 1/15: Routed 1/1 connections (100.0%) [0.1s elapsed]")
+open(args["--output"], "w", encoding="utf-8").write(text[:-1] + {TRACK!r} + ")")
+"""
+
+
+def fake_vulcans(home):
+    plan = json.loads(_core.router_install_plan("vulcans_trials", str(home), sys.platform, "x86_64"))
+    program = Path(plan["executable"])
+    program.parent.mkdir(parents=True)
+    program.write_text(VULCANS)
+    program.chmod(0o755)
     Path(plan["ready"]).write_text("x")
 
 
@@ -90,6 +115,22 @@ def test_route_check_and_apply(home, monkeypatch):
         call(server, "apply_autoroute")
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot run a script as an .exe")
+def test_vulcans_trials_routes_and_applies(home, monkeypatch):
+    fake_vulcans(home)
+    fake_drc(monkeypatch)
+    link = EditLink()
+    server = create_server(link, preload=False)
+    with pytest.raises(ToolError, match="cannot complete present tracks"):
+        call(server, "autoroute", router="vulcans_trials")
+    call(server, "autoroute", router="vulcans_trials", replace_existing=True)
+    out = call(server, "autoroute_status", wait_s=50)
+    assert out["state"] == "done" and out["clean"] is True and out["router"] == "vulcans_trials"
+    call(server, "apply_autoroute")
+    (ops, _), = link.applied
+    assert [o["op"] for o in ops] == ["delete", "track"]
+
+
 def test_new_errors_are_not_applied_unless_accepted(home, monkeypatch):
     fake_router(home)
     fake_drc(monkeypatch, errors_after=2)
@@ -120,8 +161,10 @@ def test_running_router_reports_and_stops(home):
 
 
 def test_missing_router_is_explained(home):
-    with pytest.raises(ToolError, match="install_autorouter"):
-        call(create_server(EditLink(), preload=False), "autoroute")
+    server = create_server(EditLink(), preload=False)
+    for router in ["kicad_routing_tools", "vulcans_trials"]:
+        with pytest.raises(ToolError, match="install_autorouter"):
+            call(server, "autoroute", router=router)
 
 
 def test_install_refuses_a_changed_download(home, monkeypatch):
@@ -132,8 +175,34 @@ def test_install_refuses_a_changed_download(home, monkeypatch):
     monkeypatch.setattr(autoroute.urllib.request, "urlopen", lambda *a, **k: io.BytesIO(buffer.getvalue()))
     monkeypatch.setattr(autoroute.platform, "machine", lambda: "x86_64")
     with pytest.raises(RuntimeError, match="checksum"):
-        autoroute.install()
+        autoroute.install("kicad_routing_tools")
     assert not list(home.rglob("x.txt"))
+
+
+def test_install_unpacks_a_single_program(tmp_path, monkeypatch):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as t:
+        info = tarfile.TarInfo("vulcans-trials")
+        info.size, info.mode = 4, 0o644  # as in the real release: not executable
+        t.addfile(info, io.BytesIO(b"prog"))
+    data = buffer.getvalue()
+    plan = json.loads(_core.router_install_plan("vulcans_trials", str(tmp_path), "linux", "x86_64"))
+    plan["sha256"] = hashlib.sha256(data).hexdigest()
+    monkeypatch.setattr(autoroute, "_core", SimpleNamespace(router_install_plan=lambda *a: json.dumps(plan)))
+    monkeypatch.setattr(autoroute.urllib.request, "urlopen", lambda *a, **k: io.BytesIO(data))
+    out = autoroute.install("vulcans_trials")
+    assert out["router"] == "Vulcan's Trials" and "note" not in out
+    assert Path(plan["executable"]).read_bytes() == b"prog"
+    if sys.platform != "win32":
+        assert os.access(plan["executable"], os.X_OK)
+    assert autoroute.install("vulcans_trials")["note"] == "Already installed."
+
+
+def test_arcs_use_kipy_types():
+    board = FakeBoard({})
+    op = {"op": "track", "net": "GND", "layer": "F.Cu", "width_nm": 1, "start": [0, 0], "end": [2, 0], "mid": [1, 1]}
+    assert apply_ops(board, [op, {**op, "mid": None}]) == {"tracks": 2}
+    assert board.calls == [("create", ["ArcTrack", "Track"])]
 
 
 def test_zone_uses_kipy_types():

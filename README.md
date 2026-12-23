@@ -47,8 +47,8 @@ what they draw. They have not been tried on Windows or with KiCad 9.
 | `delete_routing` | Remove a net's tracks (one layer or all) and its vias. |
 | `set_locked` | Lock or unlock parts. |
 | `refill_zones` | Refill every copper zone. |
-| `install_autorouter` | Download KiCadRoutingTools and the Python packages it needs. Claude asks first. |
-| `autoroute` | Start routing a copy of the board. Parts and locked tracks stay where they are. |
+| `install_autorouter` | Download one of the two autorouters. Claude asks first. |
+| `autoroute` | Start routing a copy of the board with the chosen router. Parts and locked tracks stay where they are. |
 | `autoroute_status` | How far the autorouter is, then KiCad's rule check of the result. |
 | `apply_autoroute` | Put the result on the live board, as one step to undo. |
 | `cancel_autoroute` | Stop the autorouter. |
@@ -69,12 +69,18 @@ The server reads the design as soon as it starts and keeps that copy until
 
 ## Autorouter
 
-The autorouter is [KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools)
-(MIT), a separate program that `install_autorouter` downloads from GitHub, checks
-against a fixed checksum and keeps in `.kicad-mcp/router` in your home folder with
-its own Python environment. It is not part of this repository.
+There are two to choose from. Both are separate programs that `install_autorouter`
+downloads from GitHub, checks against a fixed checksum and keeps under `.kicad-mcp`
+in your home folder. Neither is part of this repository.
 
-It works on a copy of the board, so nothing changes in KiCad until
+| Router | License | Notes |
+| --- | --- | --- |
+| [KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools) (`kicad_routing_tools`, the default) | MIT | Has its own Python environment. Can complete tracks that are already there. No build for Linux on ARM. |
+| [Vulcan's Trials](https://github.com/InfernoEmbedded/vulcans-trials) (`vulcans_trials`) | GPL-3.0 | One program that uses the graphics card if it can. Young. Always routes every net from nothing, so it needs `replace_existing` on a board with unlocked tracks. Leaves ground nets to a copper zone, so draw one first. |
+
+Vulcan's Trials support has only been tested with a stand-in for the program so far.
+
+A router works on a copy of the board, so nothing changes in KiCad until
 `apply_autoroute`. That refuses a result with more DRC errors than before, or a
 board that was edited meanwhile. It follows the design rules in the saved project
 file, so save the project after changing them. A dense board takes minutes and may

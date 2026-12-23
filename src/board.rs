@@ -44,6 +44,8 @@ pub struct Track {
     pub layer: String,
     pub start: (f64, f64),
     pub end: (f64, f64),
+    /// The point half way along an arc; none for a straight track.
+    pub mid: Option<(f64, f64)>,
     pub width: f64,
 }
 
@@ -427,6 +429,9 @@ pub fn parse_board(text: &str) -> Result<Board, sexpr::ParseError> {
                         layer: item.value("layer").unwrap_or("").to_string(),
                         start: s,
                         end: e,
+                        mid: item
+                            .child("mid")
+                            .and_then(|m| Some((m.arg_f64(0)?, m.arg_f64(1)?))),
                         width: item
                             .value("width")
                             .and_then(|w| w.parse().ok())

@@ -99,7 +99,7 @@ def _zone(op: dict[str, Any]) -> Any:
 def apply_ops(board: Any, ops: list[dict[str, Any]]) -> dict[str, int]:
     """Carries out a plan from the Rust core on a kipy board, inside a commit
     the caller opened. Each op already holds KiCad's units and ids."""
-    from kipy.board_types import Net, Track, Via
+    from kipy.board_types import ArcTrack, Net, Track, Via
     from kipy.geometry import Angle, Vector2
     from kipy.proto.common.types import KIID
 
@@ -152,7 +152,9 @@ def apply_ops(board: Any, ops: list[dict[str, Any]]) -> dict[str, int]:
     new = []
     for op in ops:
         if op["op"] == "track":
-            t = Track()
+            t = ArcTrack() if op.get("mid") else Track()
+            if op.get("mid"):
+                t.mid = Vector2.from_xy(*op["mid"])
             t.start = Vector2.from_xy(*op["start"])
             t.end = Vector2.from_xy(*op["end"])
             t.width = op["width_nm"]

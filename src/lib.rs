@@ -360,18 +360,25 @@ fn merge_claude_config(
 /// Runs the autorouter's logic. Requests and answers are JSON text; ValueError
 /// carries what to tell the user.
 #[pyfunction]
-fn router_install_plan(home: &str, platform: &str, machine: &str) -> PyResult<String> {
-    router::install_plan(home, platform, machine)
+fn router_install_plan(
+    router: &str,
+    home: &str,
+    platform: &str,
+    machine: &str,
+) -> PyResult<String> {
+    router::Router::parse(router)
+        .and_then(|r| router::install_plan(r, home, platform, machine))
         .map(|v| v.to_string())
         .map_err(pyo3::exceptions::PyValueError::new_err)
 }
 
 /// Stages a copy of the live board and returns the router's command as JSON.
 #[pyfunction]
-#[pyo3(signature = (*, work_dir, home, platform, replace_existing, project_path = None, project_name = None, board_filename = None, board_text = None, schematic_texts = None))]
+#[pyo3(signature = (*, router, work_dir, home, platform, replace_existing, project_path = None, project_name = None, board_filename = None, board_text = None, schematic_texts = None))]
 #[allow(clippy::too_many_arguments)]
 fn router_prepare(
     py: Python<'_>,
+    router: String,
     work_dir: String,
     home: String,
     platform: String,
@@ -391,6 +398,7 @@ fn router_prepare(
     };
     py.detach(|| {
         router::prepare(
+            router::Router::parse(&router)?,
             &inputs,
             work_dir.as_ref(),
             &home,
@@ -403,8 +411,10 @@ fn router_prepare(
 }
 
 #[pyfunction]
-fn router_progress(log: &str) -> String {
-    router::progress(log).to_string()
+fn router_progress(router: &str, log: &str) -> PyResult<String> {
+    router::Router::parse(router)
+        .map(|r| router::progress(r, log).to_string())
+        .map_err(pyo3::exceptions::PyValueError::new_err)
 }
 
 /// Plans the edit that brings the routed copy's copper to the live board.

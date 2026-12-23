@@ -18,8 +18,10 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
-from kicad_mcp import _core, autoroute as router
+from kicad_mcp import _core, autoroute as routing
 from kicad_mcp.link import DesignInputs, KiCadLink, Link
+
+RouterName = Literal["kicad_routing_tools", "vulcans_trials"]
 
 INSTRUCTIONS = """\
 Works with a running KiCad project: the live board in the PCB editor and the
@@ -41,11 +43,14 @@ After edits, `run_drc` checks the board with KiCad's own rules. `run_erc` checks
 the schematic and `export_fabrication` writes Gerbers, drill, placement, BOM and
 STEP files.
 
-`autoroute` routes the whole board with KiCadRoutingTools on a copy. It takes
-minutes: call `autoroute_status` until it is done, tell the user what KiCad's
-rule check says about the result, then `apply_autoroute` puts it on the live
-board. Place the parts and draw the outline first. It follows the rules in the
-saved project, so have the user save after changing design rules.
+`autoroute` routes the whole board on a copy, with one of two routers:
+kicad_routing_tools (the default) or vulcans_trials, which is newer, less proven
+and always starts from nothing. If the first result is poor, offer to try the
+other one and compare the rule checks. Routing takes minutes: call
+`autoroute_status` until it is done, tell the user what KiCad's rule check says
+about the result, then `apply_autoroute` puts it on the live board. Place the
+parts and draw the outline first. It follows the rules in the saved project, so
+have the user save after changing design rules.
 
 Schematics are made and changed in their files, so KiCad need not be running.
 To draw one: `create_schematic` for a new project, `search_symbols` and
@@ -168,7 +173,7 @@ class DesignCache:
 def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
     link = link or KiCadLink()
     cache = DesignCache(link)
-    jobs: list[router.Job] = []  # the autorouter run, if there is one
+    jobs: list[routing.Job] = []  # the autorouter run, if there is one
 
     @asynccontextmanager
     async def lifespan(_server: MCPServer) -> AsyncIterator[None]:
@@ -423,26 +428,29 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
         version = link.collect().kicad_version
         return run_cli("drc", inputs=inputs, schematic_parity=False, refill_zones_for=version)
 
-    def current_job() -> router.Job:
+    def current_job() -> routing.Job:
         if not jobs:
             raise ToolError("No autorouter run. Start one with `autoroute`.")
         return jobs[0]
 
     @server.tool(title="Install the autorouter", annotations=DOWNLOAD)
-    async def install_autorouter() -> dict[str, Any]:
-        """Download KiCadRoutingTools (MIT, about 16 MB) from GitHub and the Python packages it
-        needs from PyPI (about 60 MB) into the user's home folder. Ask the user before calling this."""
+    async def install_autorouter(router: RouterName = "kicad_routing_tools") -> dict[str, Any]:
+        """Download an autorouter into the user's home folder. Ask the user before calling this.
+        kicad_routing_tools: MIT, about 16 MB from GitHub and 60 MB of Python packages from PyPI.
+        vulcans_trials: GPL-3.0, one program of 6 to 10 MB from GitHub that can use the graphics card."""
         try:
-            return await asyncio.to_thread(router.install)
+            return await asyncio.to_thread(routing.install, router)
         except Exception as exc:
             raise ToolError(f"Could not install the autorouter: {exc}") from exc
 
     @server.tool(title="Autoroute the board", annotations=READ_ONLY)
-    async def autoroute(replace_existing: bool = False) -> dict[str, Any]:
+    async def autoroute(
+        replace_existing: bool = False, router: RouterName = "kicad_routing_tools"
+    ) -> dict[str, Any]:
         """Start routing a copy of the live board; the board itself does not change. Parts stay
         where they are. Takes minutes: follow with `autoroute_status`.
         replace_existing: route from nothing instead of completing the present tracks.
-        Locked tracks stay either way."""
+        Locked tracks stay either way. vulcans_trials needs this if the board has unlocked tracks."""
 
         def start() -> None:
             if jobs and jobs[0].result is None and not jobs[0].wait(0):
@@ -450,12 +458,12 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
             if jobs:
                 jobs.pop().close()
             try:
-                jobs.append(router.Job(link.design_inputs(), replace_existing, link.kicad_cli()))
+                jobs.append(routing.Job(router, link.design_inputs(), replace_existing, link.kicad_cli()))
             except Exception as exc:
                 raise ToolError(f"Could not start the autorouter: {exc}") from exc
 
         await asyncio.to_thread(start)
-        return {"state": "running", "summary": "Routing a copy of the board. Call `autoroute_status`."}
+        return {"state": "running", "router": router, "summary": "Routing a copy of the board. Call `autoroute_status`."}
 
     @server.tool(title="Autorouter status", annotations=READ_ONLY)
     async def autoroute_status(wait_s: int = 30) -> dict[str, Any]:
@@ -463,12 +471,12 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
         When it is done, gives KiCad's rule check of the routed copy."""
         job = current_job()
         if not await asyncio.to_thread(job.wait, min(max(wait_s, 0), 50)):
-            return {"state": "running", **job.progress()}
+            return {"state": "running", "router": job.router, **job.progress()}
         try:
             result = await asyncio.to_thread(job.finish, check_copy)
         except Exception as exc:
             raise ToolError(f"The autorouter gave no usable result: {exc}") from exc
-        return {"state": "done", **result["verdict"], "drc": result["drc"]}
+        return {"state": "done", "router": job.router, **result["verdict"], "drc": result["drc"]}
 
     @server.tool(title="Apply the autorouted tracks", annotations=DELETE)
     async def apply_autoroute(accept_errors: bool = False, dry_run: bool = False) -> dict[str, Any]:

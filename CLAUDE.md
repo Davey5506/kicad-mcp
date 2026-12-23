@@ -51,7 +51,9 @@ It must report no errors. Do not commit the demo files.
 
 ## Autorouter
 
-* `router.rs` pins one KiCadRoutingTools release by checksum. To update, change the version, URL and SHA-256 together and route a real board again.
+* `router.rs` pins one release each of KiCadRoutingTools and Vulcan's Trials by checksum. To update, change the version, URL and SHA-256 together and route a real board again.
+* Vulcan's Trials (read from its 1.0.1 source): even with `--headless` it searches for a running KiCad, deletes the tracks on the open board and pushes its own. Always pass `--kicad-ipc` with a socket that does not exist, and check this again before updating.
+* It also drops unlocked tracks, routes every connection whether or not it is already made, leaves ground nets to zones, rounds coordinates to four decimals and the angle of unlocked parts to 0.1 degrees, and moves silkscreen text. `router.rs` works around these on the copy; the text is never applied.
 * On Windows, KiCad's `python.exe` in a venv hands over to `pythonw.exe`, which has no console, so every program that one starts opens a terminal window. `autoroute.keep_quiet` patches the router's environment against this; `CREATE_NO_WINDOW` on the first process is not enough.
 * Processes the server starts must not inherit its stdin, which carries the MCP messages.
 

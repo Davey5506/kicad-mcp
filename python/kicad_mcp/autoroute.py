@@ -1,4 +1,4 @@
-"""Runs the autorouter on a copy of the board. The Rust core decides what to
+"""Runs an autorouter on a copy of the board. The Rust core decides what to
 download, what to run and what the result means; this only carries it out."""
 
 from __future__ import annotations
@@ -13,7 +13,6 @@ import subprocess
 import sys
 import tempfile
 import urllib.request
-import zipfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -65,42 +64,49 @@ def _run(argv: list[str]) -> None:
         raise RuntimeError(f"{Path(argv[0]).name} failed: {(proc.stderr or proc.stdout)[-600:]}")
 
 
-def install(home: str | None = None) -> dict[str, Any]:
-    """Downloads the router and sets up its own Python environment."""
+def install(router: str, home: str | None = None) -> dict[str, Any]:
+    """Downloads a router and, if it needs one, sets up its own Python environment."""
     plan = json.loads(
-        _core.router_install_plan(home or str(Path.home()), sys.platform, platform.machine())
+        _core.router_install_plan(router, home or str(Path.home()), sys.platform, platform.machine())
     )
+    done = {"installed": True, "router": plan["router"], "version": plan["version"], "folder": plan["dir"]}
     if Path(plan["ready"]).is_file():
-        return {"installed": True, "version": plan["version"], "folder": plan["dir"], "note": "Already installed."}
+        return {**done, "note": "Already installed."}
     folder = Path(plan["dir"])
     shutil.rmtree(folder, ignore_errors=True)
     folder.mkdir(parents=True)
     with tempfile.TemporaryDirectory(prefix="kicad-mcp-") as tmp:
-        archive = Path(tmp) / "router.zip"
+        archive = Path(tmp) / "router"
         with urllib.request.urlopen(plan["url"], timeout=60) as src, archive.open("wb") as dst:
             shutil.copyfileobj(src, dst)
         if hashlib.sha256(archive.read_bytes()).hexdigest() != plan["sha256"]:
             raise RuntimeError("The download does not match the expected checksum, so it was not installed.")
-        with zipfile.ZipFile(archive) as z:
-            z.extractall(folder)
-    shutil.copyfile(plan["module_from"], plan["module_to"])
-    _run([sys.executable, "-m", "venv", plan["env"]])
-    _run([plan["python"], "-m", "pip", "install", "--disable-pip-version-check", *plan["packages"]])
-    keep_quiet(plan["python"])
+        shutil.unpack_archive(archive, folder, plan["archive"])
+    if "executable" in plan:
+        Path(plan["executable"]).chmod(0o755)
+    if "python" in plan:
+        shutil.copyfile(plan["module_from"], plan["module_to"])
+        _run([sys.executable, "-m", "venv", plan["env"]])
+        _run([plan["python"], "-m", "pip", "install", "--disable-pip-version-check", *plan["packages"]])
+        keep_quiet(plan["python"])
     Path(plan["ready"]).write_text(plan["version"], encoding="utf-8")
-    return {"installed": True, "version": plan["version"], "folder": plan["dir"]}
+    return done
 
 
 class Job:
     """One autorouter run."""
 
-    def __init__(self, inputs: DesignInputs, replace_existing: bool, cli: str, home: str | None = None) -> None:
+    def __init__(
+        self, router: str, inputs: DesignInputs, replace_existing: bool, cli: str, home: str | None = None
+    ) -> None:
+        self.router = router
         self.inputs = inputs
         self.result: dict[str, Any] | None = None
         self._work = tempfile.TemporaryDirectory(prefix="kicad-mcp-route-", ignore_cleanup_errors=True)
         try:
             self.prepared = json.loads(
                 _core.router_prepare(
+                    router=router,
                     work_dir=self._work.name,
                     home=home or str(Path.home()),
                     platform=sys.platform,
@@ -108,8 +114,8 @@ class Job:
                     **inputs.as_kwargs(),
                 )
             )
-            env = dict(os.environ, PYTHONIOENCODING="utf-8")
-            # The router looks for kicad-cli on the PATH.
+            env = dict(os.environ, PYTHONIOENCODING="utf-8", **self.prepared["env"])
+            # The routers look for kicad-cli on the PATH.
             env["PATH"] = os.pathsep.join([str(Path(cli).parent), env.get("PATH", "")])
             with open(self.prepared["log"], "wb") as log:
                 self._proc = subprocess.Popen(
@@ -135,7 +141,7 @@ class Job:
 
     def progress(self) -> dict[str, Any]:
         log = Path(self.prepared["log"]).read_text(encoding="utf-8", errors="replace")
-        return json.loads(_core.router_progress(log))
+        return json.loads(_core.router_progress(self.router, log))
 
     def routed_text(self) -> str:
         output = Path(self.prepared["output"])

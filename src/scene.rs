@@ -397,22 +397,21 @@ impl Scene {
         }
     }
 
+    /// The box of each thing drawn.
+    pub fn boxes(&self) -> impl Iterator<Item = Rect> + '_ {
+        let lines = self.wires.iter().chain(&self.buses);
+        self.parts
+            .iter()
+            .map(Part::full)
+            .chain(lines.map(|w| Rect::of(w.0, w.1)))
+            .chain(self.labels.iter().map(Tag::rect))
+            .chain(self.sheets.iter().map(|s| s.0))
+            .chain(self.notes.iter().copied())
+    }
+
     /// The box around everything drawn.
     pub fn extent(&self) -> Option<Rect> {
-        bounds(
-            self.parts
-                .iter()
-                .map(Part::full)
-                .chain(
-                    self.wires
-                        .iter()
-                        .chain(&self.buses)
-                        .map(|w| Rect::of(w.0, w.1)),
-                )
-                .chain(self.labels.iter().map(Tag::rect))
-                .chain(self.sheets.iter().map(|s| s.0))
-                .chain(self.notes.iter().copied()),
-        )
+        bounds(self.boxes())
     }
 }
 

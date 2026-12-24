@@ -942,6 +942,7 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
         disconnect: list[str] | None = None,
         remove: list[str] | None = None,
         notes: list[Note] | None = None,
+        paper: str | None = None,
         project: str | None = None,
         sheet: str | None = None,
         dry_run: bool = False,
@@ -953,11 +954,12 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
 
         add: parts to place. connect: nets to draw. no_connect: unused pins, or a part's reference
         alone for all its free pins. disconnect: pins to take off their net. remove: references.
+        paper: new page size, such as "A3" or "A4 portrait". Without it, only a new sheet grows.
         project: path from create_schematic, if not the project open in KiCad. sheet: file, name
         or path such as /power/, by default the root. saved_in_kicad: set only after the user has
         saved the schematic in KiCad's open Schematic Editor; they must then use File > Revert.
         """
-        request: dict[str, Any] = {"sheet": sheet}
+        request: dict[str, Any] = {"sheet": sheet, "paper": paper}
         for key, models in (("add", add), ("connect", connect), ("update", update), ("notes", notes)):
             request[key] = [m.model_dump(exclude_none=True) for m in models or []]
         for key, names in (("no_connect", no_connect), ("disconnect", disconnect), ("remove", remove)):

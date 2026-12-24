@@ -71,7 +71,7 @@ what they draw. They have not been tried on Windows or with KiCad 9.
 | `copy_footprint` | Copies a footprint into the project's library, with other hole or pad sizes. |
 | `create_schematic` | Starts a project with an empty schematic. Never replaces one. |
 | `read_schematic` | What is on a sheet: parts, positions and the net of every pin. |
-| `edit_schematic` | Adds, connects, changes, moves and removes parts on a sheet, in one step. |
+| `edit_schematic` | Adds, connects, changes, moves and removes parts on a sheet, and sets its paper size, in one step. |
 | `undo_schematic_edit` | Takes back the last schematic edits, one at a time. |
 | `view_schematic` | A picture of a sheet, drawn by KiCad. |
 | `export_fabrication` | Gerbers, drill, placement CSV, BOM and STEP into `fab/` or a chosen folder. |

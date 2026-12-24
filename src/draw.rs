@@ -3019,7 +3019,10 @@ fn draw(mut sheet: Sheet, request: &Value, labels_only: bool) -> Result<(String,
             (to_iu(10.0), to_iu(10.0)),
             (to_iu(w - 10.0), to_iu(h - 10.0)),
         );
-        let corner = whole_page((w, h)).1;
+        let corner = Rect {
+            b: inside.b,
+            ..whole_page((w, h)).1
+        };
         let off = |e: Rect| {
             let out = e.l < inside.l || e.t < inside.t || e.r > inside.r || e.b > inside.b;
             out || e.hits(corner)

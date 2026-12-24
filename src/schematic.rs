@@ -238,6 +238,11 @@ fn drawn_points(node: &Node, out: &mut Vec<Pt>) {
         let (w, h) = (size.arg_f64(0), size.arg_f64(1));
         out.push((to_iu(x + w.unwrap_or(0.0)), to_iu(y + h.unwrap_or(0.0))));
     }
+    let round = node.child("center").and_then(xy).zip(node.child("radius"));
+    if let Some((c, r)) = round {
+        let r = to_iu(r.arg_f64(0).unwrap_or(0.0));
+        out.extend([(c.0 - r, c.1 - r), (c.0 + r, c.1 + r)]);
+    }
     for item in node.as_list() {
         match item.head() {
             Some("at" | "start" | "mid" | "end" | "center" | "xy") => out.extend(xy(item)),
@@ -607,7 +612,7 @@ mod tests {
     fn reads_paper_and_text() {
         let size = |paper: &str| parse_sheet(&format!("(kicad_sch {paper})")).unwrap().size;
         assert_eq!(size(""), (297.0, 210.0));
-        let shapes = r#"(rectangle (start 1 2) (end 3 4) (stroke (width 0))) (text_box "x" (at 5 6 0) (size 2 1))"#;
+        let shapes = r#"(rectangle (start 1 2) (end 3 4) (stroke (width 0))) (text_box "x" (at 5 6 0) (size 2 1)) (circle (center 9 9) (radius 2))"#;
         let shapes = parse_sheet(&format!("(kicad_sch {shapes})"))
             .unwrap()
             .shapes;
@@ -615,7 +620,18 @@ mod tests {
             .iter()
             .map(|p| (iu_to_mm(p.0), iu_to_mm(p.1)))
             .collect();
-        assert_eq!(mm, [(1.0, 2.0), (3.0, 4.0), (7.0, 7.0), (5.0, 6.0)]);
+        assert_eq!(
+            mm,
+            [
+                (1.0, 2.0),
+                (3.0, 4.0),
+                (7.0, 7.0),
+                (5.0, 6.0),
+                (7.0, 7.0),
+                (11.0, 11.0),
+                (9.0, 9.0)
+            ]
+        );
         assert_eq!(size(r#"(paper "A5")"#), (210.0, 148.0));
         assert_eq!(size(r#"(paper "A4" portrait)"#), (210.0, 297.0));
         assert_eq!(size(r#"(paper "User" 500 300)"#), (500.0, 300.0));

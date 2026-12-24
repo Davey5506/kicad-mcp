@@ -19,8 +19,8 @@ const TEXT: u8 = 8;
 const BUSY: u8 = 16;
 
 const TURN: u32 = 3;
-const CROSSING: u32 = 5;
-const OVER_TEXT: u32 = 4;
+const CROSSING: u32 = 12;
+const OVER_TEXT: u32 = 8;
 const BUSY_COST: u32 = 3;
 const SIDEWAYS: u32 = 3;
 

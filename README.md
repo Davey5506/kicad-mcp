@@ -150,7 +150,10 @@ KiCad 9 and 10 have no way to change an open schematic from outside, so the
 Rust core writes the `.kicad_sch` files. KiCad need not be running.
 
 1. Claude names the parts and which pins belong together. Positions are
-   optional: parts are placed next to what they connect to.
+   optional: parts are placed next to what they connect to. Claude can name a
+   block for each part, such as "USB-C AND ESD". Each block is drawn together
+   under its title, and labels join the blocks. Without names, a sheet with
+   chips gets a block around each chip.
 2. The core draws short wires, puts power symbols on supplies and uses labels
    where a wire would be long or would cross something. The rest of the file
    stays as it was, byte for byte.
@@ -310,6 +313,7 @@ src/                 Rust core and its PyO3 bindings (lib.rs)
   symlib.rs          symbol libraries: tables, search, loading
   scene.rs           where everything on a sheet is, and what touches what
   place.rs, route.rs positions for new parts, paths for wires
+  blocks.rs          which parts form a block and where each block goes
   draw.rs            plans schematic edits and checks the nets afterwards
   schfile.rs         new projects, safe saving, undo, open-file lock
   schtools.rs        what the schematic tools do, on top of the files above

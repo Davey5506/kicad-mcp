@@ -169,6 +169,8 @@ pub struct SheetFile {
     pub version: String,
     pub title: String,
     pub paper: String,
+    /// Width and height in mm.
+    pub size: (f64, f64),
     pub lib_symbols: HashMap<String, LibSymbol>,
     pub symbols: Vec<Symbol>,
     pub wires: Vec<(Pt, Pt)>,
@@ -180,6 +182,63 @@ pub struct SheetFile {
     /// The short diagonals between a bus and a wire, as their two ends.
     pub bus_entries: Vec<(Pt, Pt)>,
     pub bus_aliases: HashMap<String, Vec<String>>,
+    pub texts: Vec<Text>,
+}
+
+/// Paper sizes in mm, landscape. Within each series the smallest comes first.
+pub const PAPERS: [&[(&str, f64, f64)]; 3] = [
+    &[
+        ("A5", 210.0, 148.0),
+        ("A4", 297.0, 210.0),
+        ("A3", 420.0, 297.0),
+        ("A2", 594.0, 420.0),
+        ("A1", 841.0, 594.0),
+        ("A0", 1189.0, 841.0),
+    ],
+    &[
+        ("A", 279.4, 215.9),
+        ("B", 431.8, 279.4),
+        ("C", 558.8, 431.8),
+        ("D", 863.6, 558.8),
+        ("E", 1117.6, 863.6),
+    ],
+    &[
+        ("USLetter", 279.4, 215.9),
+        ("USLegal", 355.6, 215.9),
+        ("USLedger", 431.8, 279.4),
+    ],
+];
+
+/// Width and height of the page in mm, turned or of its own size if the sheet says so.
+fn paper_size(paper: Option<&Node>) -> (f64, f64) {
+    let name = paper.and_then(|p| p.arg(0)).unwrap_or("A4");
+    let known = PAPERS.iter().copied().flatten().find(|p| p.0 == name);
+    let own = || Some((paper?.arg_f64(1)?, paper?.arg_f64(2)?));
+    let (w, h) = match known {
+        Some(p) => (p.1, p.2),
+        None => own().unwrap_or((297.0, 210.0)),
+    };
+    let portrait =
+        paper.is_some_and(|p| p.as_list().iter().any(|a| a.as_atom() == Some("portrait")));
+    if portrait {
+        (h, w)
+    } else {
+        (w, h)
+    }
+}
+
+/// Free text on a sheet.
+#[derive(Debug, Clone)]
+pub struct Text {
+    pub text: String,
+    pub at: Pt,
+    pub angle: i32,
+    /// -1 right, 0 centred, 1 left justified.
+    pub justify: i32,
+    /// -1 with the text above its position, 0 centred, 1 below.
+    pub vertical: i32,
+    /// Letter height over the usual 1.27 mm.
+    pub scale: f64,
 }
 
 fn pt(node: &Node) -> Option<Pt> {
@@ -367,6 +426,7 @@ pub fn parse_sheet(text: &str) -> Result<SheetFile, sexpr::ParseError> {
             .unwrap_or("")
             .to_string(),
         paper: root.value("paper").unwrap_or("A4").to_string(),
+        size: paper_size(root.child("paper")),
         ..Default::default()
     };
     if let Some(libs) = root.child("lib_symbols") {
@@ -421,6 +481,24 @@ pub fn parse_sheet(text: &str) -> Result<SheetFile, sexpr::ParseError> {
                         })
                         .unwrap_or_default();
                     out.bus_aliases.insert(name.to_string(), members);
+                }
+            }
+            Some("text") => {
+                if let (Some(text), Some(at)) = (item.arg(0), pt(item)) {
+                    let effects = item.child("effects");
+                    let justify = effects.and_then(|e| e.child("justify"));
+                    let has = |k: &str| {
+                        justify.is_some_and(|j| j.as_list().iter().any(|a| a.as_atom() == Some(k)))
+                    };
+                    let size = effects.and_then(|e| e.child("font")?.child("size")?.arg_f64(0));
+                    out.texts.push(Text {
+                        text: text.to_string(),
+                        at,
+                        angle: item.at().map_or(0, |a| a.2.round() as i32),
+                        justify: i32::from(has("left")) - i32::from(has("right")),
+                        vertical: i32::from(has("top")) - i32::from(has("bottom")),
+                        scale: size.unwrap_or(1.27) / 1.27,
+                    });
                 }
             }
             Some("junction") => out.junctions.extend(pt(item)),
@@ -498,6 +576,21 @@ mod tests {
             instances: Vec::new(),
             texts: Vec::new(),
         }
+    }
+
+    #[test]
+    fn reads_paper_and_text() {
+        let size = |paper: &str| parse_sheet(&format!("(kicad_sch {paper})")).unwrap().size;
+        assert_eq!(size(""), (297.0, 210.0));
+        assert_eq!(size(r#"(paper "A5")"#), (210.0, 148.0));
+        assert_eq!(size(r#"(paper "A4" portrait)"#), (210.0, 297.0));
+        assert_eq!(size(r#"(paper "User" 500 300)"#), (500.0, 300.0));
+        let note =
+            r#"(text "a\nb" (at 10 10 0) (effects (font (size 1.27 1.27)) (justify left bottom)))"#;
+        let sheet = parse_sheet(&format!("(kicad_sch {note})")).unwrap();
+        let r = crate::scene::note_rect(&sheet.texts[0]);
+        assert_eq!((r.l, r.b), sheet.texts[0].at);
+        assert!(r.t < r.b && r.r > r.l);
     }
 
     #[test]

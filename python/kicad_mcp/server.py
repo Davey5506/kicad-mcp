@@ -65,7 +65,8 @@ Schematics are made and changed in their files, so KiCad need not be running.
 To draw one: `create_schematic` for a new project, `search_symbols` and
 `get_symbol` to pick parts and learn their pins, then one `edit_schematic` call
 with all parts and all nets together, because parts are placed by what they
-connect to. `search_footprints` and `get_footprint` find the footprint for a part, and
+connect to. Give every part a `block`, named after what that part of the circuit does, with
+each chip's capacitors and resistors in the chip's block. `search_footprints` and `get_footprint` find the footprint for a part, and
 `copy_footprint` makes a version with other holes or pads. Leave positions out unless the user cares about them. Look at the
 result with `view_schematic`, check it with `run_erc` and fix what either shows.
 Give every net that matters a name, supply each power net from somewhere
@@ -149,6 +150,10 @@ class NewPart(BaseModel):
     rotation_deg: Literal[0, 90, 180, 270] | None = Field(None, description="Counterclockwise")
     mirror: Literal["x", "y"] | None = Field(None, description="y swaps left and right, x swaps top and bottom")
     dnp: bool | None = Field(None, description="Do not populate")
+    block: str | None = Field(
+        None,
+        description="Title of the block to draw it in, such as POWER: USB 5 V TO 3.3 V. Parts of a block sit together under its title; labels join blocks",
+    )
 
 
 class PartUpdate(BaseModel):

@@ -108,6 +108,177 @@ fn draws_a_circuit_as_asked() {
 }
 
 #[test]
+fn blocks_have_titles_and_are_joined_by_labels() {
+    let b = Bench::new("blocks");
+    b.edit(json!({
+        "add": [
+            {"lib_id": "parts:R", "reference": "R1", "block": "INPUT"},
+            {"lib_id": "parts:R", "reference": "R2", "block": "INPUT"},
+            {"lib_id": "parts:C", "reference": "C1", "block": "OUTPUT"}
+        ],
+        "connect": [
+            {"net": "MID", "pins": ["R1.2", "R2.1", "C1.1"]},
+            {"net": "END", "pins": ["R2.2", "C1.2"]}
+        ]
+    }))
+    .unwrap();
+    let n = b.nets();
+    assert_eq!(n["/MID"], set(&["R1.2", "R2.1", "C1.1"]));
+    assert_eq!(n["/END"], set(&["R2.2", "C1.2"]));
+    let text = std::fs::read_to_string(b.file("t.kicad_sch")).unwrap();
+    assert!(text.contains("(text \"INPUT\"") && text.contains("(text \"OUTPUT\""));
+    // Each net has a label in both blocks.
+    for net in ["MID", "END"] {
+        let label = format!("(label \"{net}\"");
+        assert_eq!(text.matches(&label).count(), 2, "{text}");
+    }
+    // A later part joins the block that is there, and a position does not undo the others.
+    b.edit(json!({
+        "add": [
+            {"lib_id": "parts:C", "reference": "C2", "block": "INPUT"},
+            {"lib_id": "parts:R", "reference": "R3", "block": "FILTER"},
+            {"lib_id": "parts:R", "reference": "R4", "block": "FILTER", "x_mm": 50.8, "y_mm": 50.8}
+        ],
+        "connect": [
+            {"net": "MID", "pins": ["C2.1", "R3.1"]},
+            {"pins": ["R3.2", "R4.1"], "style": "wire"}
+        ]
+    }))
+    .unwrap();
+    let text = std::fs::read_to_string(b.file("t.kicad_sch")).unwrap();
+    assert_eq!(text.matches("(text \"INPUT\"").count(), 1);
+    assert_eq!(text.matches("(text \"FILTER\"").count(), 1);
+    assert_eq!(
+        b.nets()["/MID"],
+        set(&["R1.2", "R2.1", "C1.1", "C2.1", "R3.1"])
+    );
+}
+
+/// Where each reference stands, in mm.
+fn places(text: &str) -> BTreeMap<String, (f64, f64)> {
+    let sheet = kicad_core::schematic::parse_sheet(text).unwrap();
+    let mm = kicad_core::schematic::iu_to_mm;
+    let of = |s: &kicad_core::schematic::Symbol| (s.at.0, s.at.1);
+    let refs = |s: &kicad_core::schematic::Symbol| s.reference.clone();
+    let all = sheet.symbols.iter().map(|s| (refs(s), of(s)));
+    all.map(|(r, p)| (r, (mm(p.0), mm(p.1)))).collect()
+}
+
+#[test]
+fn later_edits_keep_to_the_blocks() {
+    let b = Bench::new("later");
+    let text = || std::fs::read_to_string(b.file("t.kicad_sch")).unwrap();
+    let r = |reference: &str, block: &str| json!({"lib_id": "parts:R", "reference": reference, "block": block});
+    let first = json!({
+        "add": [r("R1", "ONE"), r("R2", "ONE"), r("R3", "TWO"), r("R4", "TWO")],
+        "connect": [
+            {"net": "A", "pins": ["R1.2", "R2.1", "R3.1"]},
+            {"net": "B", "pins": ["R3.2", "R4.1"]}
+        ]
+    });
+    b.edit(first.clone()).unwrap();
+    // A capacitor on supplies only still goes to its block.
+    b.edit(json!({
+        "add": [{"lib_id": "parts:C", "reference": "C1", "block": "TWO"}],
+        "connect": [{"net": "+3V3", "pins": ["C1.1"]}, {"net": "GND", "pins": ["C1.2"]}]
+    }))
+    .unwrap();
+    let at = places(&text());
+    let far = |x: &str, y: &str| (at[x].0 - at[y].0).abs() + (at[x].1 - at[y].1).abs();
+    assert!(far("C1", "R3").min(far("C1", "R4")) < 60.0, "{at:?}");
+    // Neither is there a second title when a note stands between the title and the parts.
+    let title = kicad_core::schematic::parse_sheet(&text()).unwrap();
+    let title = title.texts.iter().find(|t| t.text == "TWO").unwrap().at;
+    let mm = kicad_core::schematic::iu_to_mm;
+    b.edit(json!({"notes": [{"text": "note", "x_mm": mm(title.0), "y_mm": mm(title.1) + 2.54}]}))
+        .unwrap();
+    b.edit(json!({"add": [{"lib_id": "parts:C", "reference": "C2", "block": "TWO"}]}))
+        .unwrap();
+    assert_eq!(text().matches("(text \"TWO\"").count(), 1);
+    let at = places(&text());
+    let far = |x: &str, y: &str| (at[x].0 - at[y].0).abs() + (at[x].1 - at[y].1).abs();
+    assert!(far("C2", "R3").min(far("C2", "C1")) < 60.0, "{at:?}");
+    // A part that connects to another block still goes to its own.
+    b.edit(json!({
+        "add": [{"lib_id": "parts:R", "reference": "R5", "block": "TWO"}],
+        "connect": [{"net": "C", "pins": ["R5.1", "R1.1"]}]
+    }))
+    .unwrap();
+    let at = places(&text());
+    let far = |x: &str, y: &str| (at[x].0 - at[y].0).abs() + (at[x].1 - at[y].1).abs();
+    let to = |all: [&str; 2]| {
+        all.map(|y| far("R5", y))
+            .into_iter()
+            .fold(f64::MAX, f64::min)
+    };
+    assert!(to(["C1", "C2"]) < to(["R1", "R2"]), "{at:?}");
+    // Drawing everything again leaves one title for each block, and the blocks.
+    b.edit(json!({"remove": ["R1", "R2", "R3", "R4", "R5", "C1", "C2"]}))
+        .unwrap();
+    b.edit(first).unwrap();
+    for title in ["ONE", "TWO"] {
+        let title = format!("(text \"{title}\"");
+        assert_eq!(text().matches(&title).count(), 1);
+    }
+    assert_eq!(text().matches("(label \"A\"").count(), 2);
+}
+
+#[test]
+fn upright_paper_grows_upright() {
+    let b = Bench::new("upright");
+    let file = b.file("t.kicad_sch");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let upright = text.replace("(paper \"A4\")", "(paper \"A4\" portrait)");
+    assert_ne!(text, upright);
+    std::fs::write(&file, upright).unwrap();
+    // With one position given, the rest of the block still finds room.
+    let mut parts: Vec<Value> = (1..=200)
+        .map(|i| json!({"lib_id": "parts:R", "reference": format!("R{i}"), "block": "X"}))
+        .collect();
+    parts[0]["x_mm"] = json!(50.8);
+    parts[0]["y_mm"] = json!(50.8);
+    b.edit(json!({"add": parts})).unwrap();
+    let text = std::fs::read_to_string(&file).unwrap();
+    let (w, h) = kicad_core::schematic::parse_sheet(&text).unwrap().size;
+    assert!(h > w && w > 210.0, "{w} {h}");
+    assert!(places(&text).values().all(|p| p.0 < w && p.1 < h));
+}
+
+#[test]
+fn a_sheet_with_only_text_still_gets_larger_paper() {
+    let b = Bench::new("note");
+    b.edit(json!({"notes": [{"text": "Read me", "x_mm": 30, "y_mm": 30}]}))
+        .unwrap();
+    let parts: Vec<Value> = (1..=200)
+        .map(|i| json!({"lib_id": "parts:R", "reference": format!("R{i}")}))
+        .collect();
+    let done = b.edit(json!({"add": parts})).unwrap();
+    let text = std::fs::read_to_string(b.file("t.kicad_sch")).unwrap();
+    assert!(!text.contains("(paper \"A4\")"), "{done}");
+    let (w, h) = kicad_core::schematic::parse_sheet(&text).unwrap().size;
+    assert!(places(&text).values().all(|p| p.0 < w && p.1 < h));
+}
+
+#[test]
+fn a_block_of_positioned_parts_gets_a_title() {
+    let b = Bench::new("positioned");
+    b.edit(json!({
+        "add": [
+            {"lib_id": "parts:R", "reference": "R1", "block": "FILTER", "x_mm": 101.6, "y_mm": 101.6},
+            {"lib_id": "parts:R", "reference": "R2", "block": "FILTER", "x_mm": 127.0, "y_mm": 101.6}
+        ],
+        "connect": [{"net": "A", "pins": ["R1.2", "R2.1"]}]
+    }))
+    .unwrap();
+    let text = std::fs::read_to_string(b.file("t.kicad_sch")).unwrap();
+    let sheet = kicad_core::schematic::parse_sheet(&text).unwrap();
+    assert_eq!(sheet.texts.len(), 1);
+    let at = kicad_core::schematic::iu_to_mm(sheet.texts[0].at.1);
+    assert!(at < 97.0 && at > 70.0, "{at}");
+    assert_eq!(places(&text)["R1"], (101.6, 101.6));
+}
+
+#[test]
 fn refuses_shorts_and_unknown_things_without_writing() {
     let b = Bench::new("short");
     b.supply();

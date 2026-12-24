@@ -157,7 +157,9 @@ jobs:
       contents: read
       id-token: write # proves to the Worker that this is a release run
     env:
-      DOWNLOADS: https://kicad.davidkennedy.us
+      # Not kicad.davidkennedy.us, where KiCad downloads: that domain's bot
+      # protection stops GitHub's machines.
+      DOWNLOADS: https://kicad-mcp-downloads.davey5506.workers.dev
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8

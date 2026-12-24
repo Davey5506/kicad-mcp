@@ -1,7 +1,7 @@
 name = "kicad-mcp-downloads"
 main = "worker.mjs"
 compatibility_date = "2026-12-01"
-workers_dev = false
+workers_dev = true # the Release workflow uploads there
 preview_urls = false
 # LINK_KEY, the secret part of the link, is only set in Cloudflare.
 keep_vars = true

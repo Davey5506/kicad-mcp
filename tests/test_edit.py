@@ -22,7 +22,8 @@ class EditLink(FixtureLink):
         self.fail = fail
         self.saved = False
 
-    def apply_plan(self, ops, message):
+    def apply_plan(self, ops, message, session):
+        assert session == self.session()
         if self.fail:
             raise RuntimeError("item is locked")
         self.applied.append((ops, message))

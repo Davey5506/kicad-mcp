@@ -12,7 +12,10 @@ def build_status(
     project_path: str | None = None,
     boards: list[str] = ...,
     schematics: list[str] = ...,
+    running: str | None = None,
+    installed: str | None = None,
 ) -> dict[str, Any]: ...
+def outdated(running: str | None, installed: str | None) -> str | None: ...
 
 Area = tuple[float, float, float, float]
 

@@ -53,6 +53,8 @@ type Area = (f64, f64, f64, f64);
     project_path = None,
     boards = Vec::new(),
     schematics = Vec::new(),
+    running = None,
+    installed = None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn build_status<'py>(
@@ -65,7 +67,10 @@ fn build_status<'py>(
     project_path: Option<String>,
     boards: Vec<String>,
     schematics: Vec<String>,
+    running: Option<String>,
+    installed: Option<String>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let connector = running.clone();
     let to_v = |(a, b, c): VersionTuple| Version::new(a, b, c);
     let facts = status::Facts {
         error,
@@ -78,6 +83,8 @@ fn build_status<'py>(
         project_path,
         boards,
         schematics,
+        running,
+        installed,
     };
     let s = status::build(facts);
 
@@ -102,8 +109,16 @@ fn build_status<'py>(
     out.set_item("boards", s.boards)?;
     out.set_item("schematics", s.schematics)?;
     out.set_item("issues", s.issues)?;
+    out.set_item("connector_version", connector)?;
     out.set_item("core_version", env!("CARGO_PKG_VERSION"))?;
     Ok(out)
+}
+
+/// What to tell the user when the running server is not the installed one.
+#[pyfunction]
+#[pyo3(signature = (running, installed))]
+fn outdated(running: Option<String>, installed: Option<String>) -> Option<String> {
+    status::outdated(running.as_deref(), installed.as_deref())
 }
 
 /// A design read from the schematic files and the board. Views come back as
@@ -504,6 +519,7 @@ fn router_verdict(before: &str, after: &str) -> String {
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    m.add_function(wrap_pyfunction!(outdated, m)?)?;
     m.add_function(wrap_pyfunction!(build_status, m)?)?;
     m.add_function(wrap_pyfunction!(read_design, m)?)?;
     m.add_function(wrap_pyfunction!(prepare_check, m)?)?;

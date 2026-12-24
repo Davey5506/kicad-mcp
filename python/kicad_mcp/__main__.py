@@ -88,9 +88,11 @@ def main(argv: list[str] | None = None) -> int:
         return int(failed)
     if args.command == "status":
         from kicad_mcp import _core
+        from kicad_mcp.build import versions
         from kicad_mcp.link import KiCadLink
 
-        print(json.dumps(_core.build_status(**KiCadLink().collect().as_kwargs()), indent=2))
+        facts = KiCadLink().collect().as_kwargs()
+        print(json.dumps(_core.build_status(**facts, **versions()), indent=2))
         return 0
 
     from kicad_mcp.server import create_server

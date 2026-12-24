@@ -6,6 +6,10 @@ the Rust core, which interprets it.
 
 from __future__ import annotations
 
+import functools
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -42,12 +46,23 @@ class DesignInputs:
         return dict(self.__dict__)
 
 
+class KiCadBusy(Exception):
+    """KiCad runs but does not answer now, for example because a dialog is open."""
+
+    def __init__(self) -> None:
+        super().__init__("KiCad is busy, for example with an open dialog")
+
+
 class Link(Protocol):
     def collect(self) -> Facts: ...
 
+    def session(self) -> tuple[str, ...]: ...
+
     def design_inputs(self) -> DesignInputs: ...
 
-    def apply_plan(self, ops: list[dict[str, Any]], message: str) -> dict[str, int]: ...
+    def apply_plan(
+        self, ops: list[dict[str, Any]], message: str, session: tuple[str, ...]
+    ) -> dict[str, int]: ...
 
     def refill_zones(self) -> None: ...
 
@@ -252,6 +267,29 @@ def apply_ops(board: Any, ops: list[dict[str, Any]]) -> dict[str, int]:
     return {k: v for k, v in done.items() if v}
 
 
+def _is_busy(exc: Exception) -> bool:
+    """Whether KiCad got the request but could not answer it now."""
+    from kipy.proto.common import ApiStatusCode
+
+    return (
+        isinstance(exc, KiCadBusy)
+        or getattr(exc, "code", None) in (ApiStatusCode.AS_BUSY, ApiStatusCode.AS_NOT_READY)
+        or ("receiving reply" in str(exc) and "Timed out" in str(exc))
+    )
+
+
+def _alone(method: Any) -> Any:
+    """One use of the connection at a time: tools run on several threads, and a second
+    request on the connection would cancel the one that waits for its answer."""
+
+    @functools.wraps(method)
+    def run(self: KiCadLink, *args: Any, **kwargs: Any) -> Any:
+        with self._in_use:
+            return method(self, *args, **kwargs)
+
+    return run
+
+
 class KiCadLink:
     """Connection to the KiCad IPC API through kicad-python."""
 
@@ -264,6 +302,7 @@ class KiCadLink:
         self._socket_path = socket_path
         self._timeout_ms = timeout_ms
         self._kicad: Any = None
+        self._in_use = threading.RLock()
 
     def _connect(self) -> Any:
         if self._kicad is None:
@@ -276,14 +315,56 @@ class KiCadLink:
             )
         return self._kicad
 
+    def _boards(self) -> list[Any]:
+        """The boards open in KiCad. Every use of the connection starts here: a KiCad that
+        was restarted refuses the old connection, so this makes a new one and asks again.
+        It only reads, so asking twice is safe."""
+        from kipy.proto.common.types import DocumentType
+
+        reused = self._kicad is not None
+        try:
+            return list(self._connect().get_open_documents(DocumentType.DOCTYPE_PCB))
+        except Exception as exc:
+            self._kicad = None  # a late answer must not reach the next request
+            if _is_busy(exc):
+                raise KiCadBusy from exc
+            if not reused:
+                raise
+        return self._boards()
+
+    def session(self) -> tuple[str, ...]:
+        """Differs once KiCad was restarted or another board was opened."""
+        with self._soon():
+            boards = self._boards()
+            # KiCad makes a new token each time it starts.
+            token = self._connect()._client._kicad_token
+            return (token, *(p for b in boards[:1] for p in (b.project.path, b.board_filename)))
+
+    @contextmanager
+    def _soon(self) -> Iterator[None]:
+        """The connection, unless a long step such as a zone refill has it."""
+        if not self._in_use.acquire(timeout=self._timeout_ms / 1000):
+            raise KiCadBusy
+        try:
+            yield
+        finally:
+            self._in_use.release()
+
     def collect(self) -> Facts:
+        try:
+            with self._soon():
+                return self._collect()
+        except KiCadBusy as exc:
+            return Facts(error=str(exc))
+
+    def _collect(self) -> Facts:
         from kipy.proto.common.types import DocumentType
 
         try:
+            boards = self._boards()
             kicad = self._connect()
             version = kicad.get_version()
             api = kicad.get_api_version()
-            boards = kicad.get_open_documents(DocumentType.DOCTYPE_PCB)
             # KiCad 9 and 10 answer this with an error or an empty list.
             try:
                 schematics = kicad.get_open_documents(DocumentType.DOCTYPE_SCHEMATIC)
@@ -291,6 +372,8 @@ class KiCadLink:
                 schematics = []
         except Exception as exc:  # kipy raises its own ConnectionError and ApiError
             self._kicad = None  # reconnect next time
+            if _is_busy(exc):
+                raise KiCadBusy from exc
             return Facts(error=str(exc) or type(exc).__name__)
 
         project = boards[0].project if boards else None
@@ -304,13 +387,10 @@ class KiCadLink:
             schematics=[d.sheet_path.path_human_readable or "/" for d in schematics],
         )
 
+    @_alone
     def design_inputs(self) -> DesignInputs:
         """Fetches the open board as text, which includes unsaved edits, and the project location."""
-        try:
-            board = self._connect().get_board()
-        except Exception:
-            self._kicad = None
-            raise
+        board = self._board()
         doc = board.document
         inputs = DesignInputs(
             project_path=doc.project.path or None,
@@ -347,14 +427,22 @@ class KiCadLink:
             return None
 
     def _board(self) -> Any:
+        if not self._boards():
+            raise RuntimeError("no board is open in the PCB editor")
         try:
             return self._connect().get_board()
         except Exception:
             self._kicad = None
             raise
 
-    def apply_plan(self, ops: list[dict[str, Any]], message: str) -> dict[str, int]:
-        """Applies the plan as one commit, so one undo in KiCad reverts all of it."""
+    @_alone
+    def apply_plan(
+        self, ops: list[dict[str, Any]], message: str, session: tuple[str, ...]
+    ) -> dict[str, int]:
+        """Applies the plan as one commit, so one undo in KiCad reverts all of it.
+        session: what `session` gave when the board was read for this plan."""
+        if self.session() != session:
+            raise RuntimeError("it was restarted or another board was opened meanwhile, so call this again")
         board = self._board()
         commit = board.begin_commit()
         try:
@@ -365,9 +453,11 @@ class KiCadLink:
         board.push_commit(commit, message)
         return done
 
+    @_alone
     def refill_zones(self) -> None:
         self._board().refill_zones(block=True, max_poll_seconds=120.0)
 
+    @_alone
     def net_classes(self, nets: list[str]) -> dict[str, dict[str, Any]]:
         """The class KiCad applies to each net, with its values. Leaves out unknown nets."""
         from kipy.board_types import Net
@@ -393,6 +483,7 @@ class KiCadLink:
             out[net] = row
         return out
 
+    @_alone
     def open_board_update(self) -> None:
         """Opens KiCad's Update PCB from Schematic dialog. KiCad does not answer until the
         user closes it, so running out of time means that it is open."""
@@ -409,9 +500,11 @@ class KiCadLink:
         if reply.status != RunActionStatus.RAS_OK:
             raise RuntimeError("this KiCad has no such command")
 
+    @_alone
     def save_board(self) -> None:
         self._board().save()
 
+    @_alone
     def kicad_cli(self) -> str:
         """Path to the kicad-cli that belongs to the running KiCad."""
         try:

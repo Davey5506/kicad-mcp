@@ -33,7 +33,7 @@ what they draw. They have not been tried on Windows or with KiCad 9.
 
 | Tool | Does |
 | --- | --- |
-| `status` | Says whether KiCad is reachable, what is open and what this version supports. |
+| `status` | Says whether KiCad is reachable, what is open, what this version supports and whether the running connector is the installed one. |
 | `design_snapshot` | Summarizes the schematic and live board: size, layers, parts, nets and every place they disagree. Claude reads this first. |
 | `get_component` | One part as the schematic and board see it: position, and each pin's net and pad position. |
 | `get_net` | One net: tracks, vias, zones and labels, and each pad's position, size and layers. |

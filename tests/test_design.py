@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
-from kicad_mcp.link import DesignInputs, Facts
+from kicad_mcp.link import DesignInputs, Facts, KiCadBusy
 from kicad_mcp.server import create_server
 
 FIXTURE = Path(__file__).parent / "fixtures" / "divider"
@@ -19,6 +19,9 @@ class FixtureLink:
 
     def collect(self) -> Facts:
         return Facts(kicad_version=(10, 0, 4), boards=["divider.kicad_pcb"])
+
+    def session(self) -> tuple[str, ...]:
+        return ("token", str(FIXTURE), "divider.kicad_pcb")
 
     def design_inputs(self) -> DesignInputs:
         self.calls += 1
@@ -158,6 +161,49 @@ def test_live_schematic_sheets_are_used_when_kicad_sends_them():
     out = call(create_server(LiveSchematicLink(), preload=False), "design_snapshot").structured_content
     assert out["files"]["schematic_source"] == "live"
     assert out["checks"]["warnings"] == 0
+
+
+def test_a_restarted_kicad_is_read_again():
+    link = FixtureLink()
+    server = create_server(link, preload=False)
+    call(server, "get_component", reference="R1")
+    call(server, "get_component", reference="R1")
+    assert link.calls == 1
+    link.session = lambda: ("another token", str(FIXTURE), "divider.kicad_pcb")
+    call(server, "get_component", reference="R1")
+    call(server, "get_component", reference="R1")
+    assert link.calls == 2
+
+    def busy():
+        raise KiCadBusy
+
+    # A dialog in KiCad does not stop the read tools.
+    good, link.session = link.session, busy
+    for tool in ("list_nets", "list_components", "design_findings", "design_snapshot", "list_zones"):
+        assert "may be old" in call(server, tool).structured_content["notice"]
+    for tool, args in (("get_component", {"reference": "R1"}), ("get_net", {"name": "GND"})):
+        assert "may be old" in call(server, tool, **args).structured_content["notice"]
+    with pytest.raises(ToolError, match="busy"):
+        call(server, "design_snapshot", refresh=True)
+    link.session = good
+    assert "notice" not in call(server, "list_nets").structured_content
+    assert link.calls == 2
+
+    def closed():
+        raise ConnectionError("Timed out")
+
+    # No old data once KiCad is closed.
+    link.session = closed
+    with pytest.raises(ToolError, match="Could not reach KiCad"):
+        call(server, "get_component", reference="R1")
+
+
+def test_the_snapshot_says_when_another_build_is_installed(monkeypatch):
+    server = create_server(FixtureLink(), preload=False)
+    assert "notice" not in call(server, "design_snapshot").structured_content
+    monkeypatch.setattr("kicad_mcp.build._installed", lambda: "9.9.9+gnew")
+    out = call(server, "design_snapshot").structured_content
+    assert "9.9.9+gnew" in out["notice"]
 
 
 class ChangedBoardLink(FixtureLink):

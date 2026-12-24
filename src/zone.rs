@@ -334,7 +334,7 @@ fn find<'a>(board: &'a Board, request: &Value) -> Result<&'a Zone, String> {
 }
 
 /// Whether two sides of a closed outline cross.
-fn crosses_itself(p: &[(f64, f64)]) -> bool {
+pub(crate) fn crosses_itself(p: &[(f64, f64)]) -> bool {
     let turn = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| {
         (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
     };

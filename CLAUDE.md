@@ -54,6 +54,7 @@ It must report no errors. Do not commit the demo files.
 * Pad position on the board = footprint + (x cos θ + y sin θ, -x sin θ + y cos θ), with Y down. The demo check confirms this on thousands of track ends.
 * Zones: `zone.rs` is the only zone reader; the autorouter compares boards with it too. Edit a zone by changing the item KiCad returns, so settings the tools do not know survive. KiCad 10.0.9 accepts zone changes over IPC, and deleting an added zone leaves the board text as it was. Once in about five live edits the first refill left loose islands (15 pieces instead of 2); the next refill was right. Cause unknown.
 * KiCad 10's IPC cannot add a footprint from text: `ParseAndCreateItemsFromString` is an empty stub (`api_handler_pcb.cpp`, 10.0 branch). Running `common.Control.updatePcbFromSchematic` opens the update dialog, and the reply only comes once it is closed. It also opens the Schematic Editor, whose lock file then makes `edit_schematic` refuse.
+* KiCad 10's IPC has no call for the board's design rules, so `rules.rs` reads the saved `.kicad_pro` and `.kicad_dru`. `GetNetClassForNets` does work and gives the class KiCad applies, so do not copy KiCad's pattern matching.
 * Edits go through one commit (`begin_commit` / `push_commit`, `drop_commit` on error) so one Ctrl+Z undoes them.
 
 ## Autorouter

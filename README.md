@@ -47,6 +47,8 @@ what they draw. They have not been tried on Windows or with KiCad 9.
 | `add_via` | Add a through via on a net. |
 | `delete_routing` | Remove a net's tracks (one layer or all) and its vias. |
 | `set_locked` | Lock or unlock parts. |
+| `get_design_rules` | The project's minimums, net classes, custom rules and the class each net gets. |
+| `set_board_outline` | Draw or replace the board outline, with optional rounded corners, and warn about what no longer fits. |
 | `list_zones` | Copper zones and rule areas: settings, outline and how many pieces each layer is filled in. |
 | `add_zone` | Pour copper for a net on one or more layers, over the whole board or inside given points. |
 | `edit_zone` | Change a zone's net, layers, outline, clearance, thermal reliefs, priority or name. |

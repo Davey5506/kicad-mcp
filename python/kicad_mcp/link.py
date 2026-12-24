@@ -51,6 +51,8 @@ class Link(Protocol):
 
     def refill_zones(self) -> None: ...
 
+    def net_classes(self, nets: list[str]) -> dict[str, dict[str, Any]]: ...
+
     def open_board_update(self) -> None: ...
 
     def save_board(self) -> None: ...
@@ -114,6 +116,31 @@ def _zone(op: dict[str, Any]) -> Any:
     return z
 
 
+def _edge(op: dict[str, Any]) -> Any:
+    """A line, arc or rectangle on Edge.Cuts."""
+    from kipy.board_types import BoardArc, BoardRectangle, BoardSegment
+    from kipy.geometry import Vector2
+    from kipy.proto.common.types import GraphicFillType, StrokeLineStyle
+
+    points = [Vector2.from_xy(x, y) for x, y in op["points"]]
+    item: Any
+    if op["shape"] == "rect":
+        item = BoardRectangle()
+        item.top_left, item.bottom_right = points
+    elif op["shape"] == "arc":
+        item = BoardArc()
+        item.start, item.mid, item.end = points
+    else:
+        item = BoardSegment()
+        item.start, item.end = points
+    item.layer = _layer("Edge.Cuts")
+    look = item.proto.shape.attributes
+    look.stroke.width.value_nm = op["width_nm"]
+    look.stroke.style = StrokeLineStyle.SLS_SOLID
+    look.fill.fill_type = GraphicFillType.GFT_UNFILLED
+    return item
+
+
 def _flip(board: Any, fp: Any, op: dict[str, Any]) -> Any:
     """Flips a footprint and returns it as KiCad has it now. Do not go on with `fp`: kipy
     keeps its old pads and graphics, and the next update would write them back."""
@@ -135,7 +162,7 @@ def apply_ops(board: Any, ops: list[dict[str, Any]]) -> dict[str, int]:
     from kipy.geometry import Angle, Vector2
     from kipy.proto.common.types import KIID
 
-    done = {"moved": 0, "flipped": 0, "tracks": 0, "vias": 0, "zones": 0, "deleted": 0, "locked": 0}
+    done = {"moved": 0, "flipped": 0, "tracks": 0, "vias": 0, "zones": 0, "outline": 0, "deleted": 0, "locked": 0}
     by_id = {
         op["uuid"]: op for op in ops if op["op"] in ("move", "lock", "edit_zone")
     }
@@ -200,6 +227,9 @@ def apply_ops(board: Any, ops: list[dict[str, Any]]) -> dict[str, int]:
         elif op["op"] == "zone":
             new.append(_zone(op))
             done["zones"] += 1
+        elif op["op"] == "edge":
+            new.append(_edge(op))
+            done["outline"] += 1
     if new:
         board.create_items(new)
     return {k: v for k, v in done.items() if v}
@@ -320,6 +350,31 @@ class KiCadLink:
 
     def refill_zones(self) -> None:
         self._board().refill_zones(block=True, max_poll_seconds=120.0)
+
+    def net_classes(self, nets: list[str]) -> dict[str, dict[str, Any]]:
+        """The class KiCad applies to each net, with its values. Leaves out unknown nets."""
+        from kipy.board_types import Net
+
+        found = self._board().get_netclass_for_nets([Net(name=n) for n in nets])
+        out: dict[str, dict[str, Any]] = {}
+        for net, net_class in found.items():
+            p = net_class.proto
+            row = {"class": ", ".join(p.constituents) or p.name}
+            for key, field in (
+                ("clearance_nm", "clearance"),
+                ("track_width_nm", "track_width"),
+                ("diff_pair_width_nm", "diff_pair_track_width"),
+                ("diff_pair_gap_nm", "diff_pair_gap"),
+            ):
+                if p.board.HasField(field):
+                    row[key] = getattr(p.board, field).value_nm
+            if p.board.HasField("via_stack"):
+                via = p.board.via_stack
+                row["via_drill_nm"] = via.drill.diameter.x_nm
+                if via.copper_layers:
+                    row["via_diameter_nm"] = via.copper_layers[0].size.x_nm
+            out[net] = row
+        return out
 
     def open_board_update(self) -> None:
         """Opens KiCad's Update PCB from Schematic dialog. KiCad does not answer until the

@@ -164,6 +164,16 @@ impl BBox {
     }
 }
 
+/// A drawing on Edge.Cuts that belongs to the board itself.
+#[derive(Debug, Clone)]
+pub struct EdgeItem {
+    pub uuid: String,
+    pub locked: bool,
+    /// Where an open item, such as a line or arc, starts and ends.
+    pub ends: Option<[(f64, f64); 2]>,
+    pub extent: Option<BBox>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Board {
     pub file_version: String,
@@ -178,7 +188,9 @@ pub struct Board {
     pub zone_count: usize,
     pub zones: Vec<Zone>,
     pub outline: Option<BBox>,
+    /// Every shape on Edge.Cuts, those of footprints included.
     pub outline_items: usize,
+    pub edge_items: Vec<EdgeItem>,
 }
 
 impl Board {
@@ -327,6 +339,24 @@ fn footprint(node: &Node, table: &HashMap<String, String>) -> Footprint {
     }
 }
 
+/// The outermost points of an arc's circle that lie on the arc itself.
+fn arc_extremes(s: (f64, f64), m: (f64, f64), e: (f64, f64)) -> Vec<(f64, f64)> {
+    let (bx, by, cx, cy) = (m.0 - s.0, m.1 - s.1, e.0 - s.0, e.1 - s.1);
+    let d = 2.0 * (bx * cy - by * cx);
+    if d.abs() < 1e-9 {
+        return Vec::new();
+    }
+    let (b, c) = (bx * bx + by * by, cx * cx + cy * cy);
+    let (ux, uy) = ((cy * b - by * c) / d, (bx * c - cx * b) / d);
+    let (x, y, r) = (s.0 + ux, s.1 + uy, ux.hypot(uy));
+    // The arc is the part of the circle on the middle point's side of the chord.
+    let side = |p: (f64, f64)| cx * (p.1 - s.1) - cy * (p.0 - s.0);
+    [(x - r, y), (x + r, y), (x, y - r), (x, y + r)]
+        .into_iter()
+        .filter(|p| side(*p) * side(m) > 0.0)
+        .collect()
+}
+
 fn add_outline(node: &Node, outline: &mut Option<BBox>) -> bool {
     if node.value("layer") != Some("Edge.Cuts") {
         return false;
@@ -346,7 +376,7 @@ fn add_outline(node: &Node, outline: &mut Option<BBox>) -> bool {
                 BBox::add(outline, cx + r, cy + r);
             }
         }
-        Some("gr_poly") => {
+        Some("gr_poly") | Some("gr_curve") => {
             if let Some(pts) = node.child("pts") {
                 for p in pts.children("xy") {
                     if let (Some(x), Some(y)) = (p.arg_f64(0), p.arg_f64(1)) {
@@ -356,12 +386,17 @@ fn add_outline(node: &Node, outline: &mut Option<BBox>) -> bool {
             }
         }
         _ => {
-            for name in ["start", "mid", "end"] {
-                if let Some(p) = node.child(name) {
-                    if let (Some(x), Some(y)) = (p.arg_f64(0), p.arg_f64(1)) {
-                        BBox::add(outline, x, y);
-                    }
-                }
+            let points: Vec<(f64, f64)> = ["start", "mid", "end"]
+                .iter()
+                .filter_map(|name| node.child(name))
+                .filter_map(|p| Some((p.arg_f64(0)?, p.arg_f64(1)?)))
+                .collect();
+            let bulge = match points[..] {
+                [s, m, e] => arc_extremes(s, m, e),
+                _ => Vec::new(),
+            };
+            for (x, y) in points.into_iter().chain(bulge) {
+                BBox::add(outline, x, y);
             }
         }
     }
@@ -478,6 +513,27 @@ pub fn parse_board(text: &str) -> Result<Board, sexpr::ParseError> {
             }
             Some(h) if h.starts_with("gr_") && add_outline(item, &mut b.outline) => {
                 b.outline_items += 1;
+                let mut extent = None;
+                add_outline(item, &mut extent);
+                let ends = match h {
+                    "gr_line" | "gr_arc" => start_end(item).map(|(s, e)| [s, e]),
+                    "gr_curve" => item.child("pts").and_then(|p| {
+                        let at = |n: &Node| Some((n.arg_f64(0)?, n.arg_f64(1)?));
+                        let points: Vec<_> = p.children("xy").filter_map(at).collect();
+                        Some([*points.first()?, *points.last()?])
+                    }),
+                    _ => None,
+                };
+                b.edge_items.push(EdgeItem {
+                    uuid: item
+                        .value("uuid")
+                        .or_else(|| item.value("tstamp"))
+                        .unwrap_or("")
+                        .to_string(),
+                    locked: item.flag("locked"),
+                    ends,
+                    extent,
+                });
             }
             _ => {}
         }
@@ -489,6 +545,21 @@ pub fn parse_board(text: &str) -> Result<Board, sexpr::ParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outline_measures_how_far_arcs_reach() {
+        // Three quarters of a circle of radius 5 around 10, 10: it reaches left, up and right.
+        let r = 5.0 / 2f64.sqrt();
+        let text = format!(
+            r#"(kicad_pcb (gr_arc (start {a} {b}) (mid 10 5) (end {b} {b}) (layer "Edge.Cuts") (uuid "a")))"#,
+            a = 10.0 - r,
+            b = 10.0 + r
+        );
+        let o = parse_board(&text).unwrap().outline.unwrap();
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        assert!(near(o.min_x, 5.0) && near(o.max_x, 15.0) && near(o.min_y, 5.0));
+        assert!(near(o.max_y, 10.0 + r), "{o:?}");
+    }
 
     const V10: &str = r#"(kicad_pcb (version 20260101)
       (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))

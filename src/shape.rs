@@ -1,6 +1,6 @@
 //! Copper shapes and the distances between them, in mm.
 
-use crate::board::{circle, place};
+use crate::board::{circle, place, BBox};
 use crate::sexpr::Node;
 
 pub type Point = (f64, f64);
@@ -18,6 +18,14 @@ pub struct Shape {
 }
 
 impl Shape {
+    /// Distance of a dot's edge to a box, below zero where the dot reaches into it.
+    pub fn distance_to_box(&self, b: &BBox) -> f64 {
+        let p = self.points[0];
+        let x = (b.min_x - p.0).max(p.0 - b.max_x).max(0.0);
+        let y = (b.min_y - p.1).max(p.1 - b.max_y).max(0.0);
+        x.hypot(y) - self.grow
+    }
+
     /// Distance to a line segment, below zero where the segment is inside the shape.
     pub fn distance(&self, a: Point, b: Point) -> f64 {
         let p = &self.points;
@@ -161,7 +169,33 @@ pub fn drawn(item: &Node, center: Point, angle: f64) -> Option<Shape> {
     };
     let (points, closed) = match (kind, start, end) {
         (Some("line"), Some(s), Some(e)) => (vec![s, e], false),
+        // KiCad 5: `start` is the centre, `end` where the arc starts, and a positive
+        // angle goes clockwise.
+        (Some("arc"), Some(c), Some(e)) if item.child("angle").is_some() => {
+            let sweep: f64 = item.value("angle")?.parse().ok()?;
+            let from = (e.0 - c.0, e.1 - c.1);
+            (
+                arc(e, place(c, -sweep / 2.0, from), place(c, -sweep, from)),
+                false,
+            )
+        }
         (Some("arc"), Some(s), Some(e)) => (xy("mid").map_or(vec![s, e], |m| arc(s, m, e)), false),
+        (Some("curve"), ..) => {
+            let pts: Vec<Point> = item
+                .child("pts")?
+                .children("xy")
+                .filter_map(|p| Some((p.arg_f64(0)?, p.arg_f64(1)?)))
+                .collect();
+            let [a, b, c, d] = pts[..] else { return None };
+            let at = |i: i32| {
+                let (t, u) = (f64::from(i) / 32.0, 1.0 - f64::from(i) / 32.0);
+                let mix = |a: f64, b: f64, c: f64, d: f64| {
+                    u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d
+                };
+                (mix(a.0, b.0, c.0, d.0), mix(a.1, b.1, c.1, d.1))
+            };
+            ((0..=32).map(at).collect(), false)
+        }
         (Some("rect"), Some(s), Some(e)) => (vec![s, (e.0, s.1), e, (s.0, e.1)], true),
         (Some("circle"), _, Some(e)) => {
             let c = xy("center")?;

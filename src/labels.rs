@@ -28,10 +28,19 @@ fn apart(area: &Shape, other: &Shape) -> f64 {
     }
 }
 
+/// Whether a point is on the board: a line from it crosses the edge an odd number of times.
+fn inside(edges: &[(Point, Point)], p: Point) -> bool {
+    let crosses = |(a, b): &&(Point, Point)| {
+        (a.1 > p.1) != (b.1 > p.1) && p.0 < (b.0 - a.0) * (p.1 - a.1) / (b.1 - a.1) + a.0
+    };
+    edges.iter().filter(crosses).count() % 2 == 1
+}
+
 /// What a label must stay clear of, with names for messages.
 struct Obstacles {
     shapes: Vec<(Shape, Point, f64, String)>,
-    outline: Option<BBox>,
+    /// Lines of the board's edge, if they tell inside from outside.
+    edges: Vec<(Point, Point)>,
 }
 
 impl Obstacles {
@@ -68,30 +77,42 @@ impl Obstacles {
         for item in board.silk.iter().filter(|i| i.layer == silk) {
             add(&item.shape, "other silkscreen".into());
         }
-        Obstacles {
-            shapes,
-            outline: board.outline,
+        for edge in &board.edges {
+            // Only its line is in the way, not what it encloses.
+            let line = Shape {
+                filled: false,
+                ..edge.clone()
+            };
+            add(&line, "the board's edge".into());
         }
+        let mut edges: Vec<(Point, Point)> = Vec::new();
+        for e in &board.edges {
+            edges.extend(e.points.windows(2).map(|w| (w[0], w[1])));
+            if let (true, Some(a), Some(b)) = (e.closed, e.points.last(), e.points.first()) {
+                edges.push((*a, *b));
+            }
+        }
+        // An outline with gaps would put every part outside.
+        let on = board
+            .footprints
+            .iter()
+            .filter(|f| inside(&edges, (f.x, f.y)));
+        if on.count() * 2 < board.footprints.len() {
+            edges.clear();
+        }
+        Obstacles { shapes, edges }
     }
 
     /// What a label is closer to than `gap`.
     fn hit(&self, label: &Label, gap: f64) -> Option<&str> {
         let area = label.area();
-        let half = (area.points[0].0 - label.at.0).hypot(area.points[0].1 - label.at.1);
-        let inside = |b: &BBox| {
-            let mut p = area.points.iter();
-            p.all(|p| {
-                p.0 >= b.min_x + gap
-                    && p.0 <= b.max_x - gap
-                    && p.1 >= b.min_y + gap
-                    && p.1 <= b.max_y - gap
-            })
-        };
-        if self.outline.as_ref().is_some_and(|b| !inside(b)) {
+        let middle = label.middle();
+        let half = (area.points[0].0 - middle.0).hypot(area.points[0].1 - middle.1);
+        if !self.edges.is_empty() && !inside(&self.edges, middle) {
             return Some("the board's edge");
         }
         let near = |(shape, c, r, _): &&(Shape, Point, f64, String)| {
-            (c.0 - label.at.0).hypot(c.1 - label.at.1) < r + half + gap && apart(&area, shape) < gap
+            (c.0 - middle.0).hypot(c.1 - middle.1) < r + half + gap && apart(&area, shape) < gap
         };
         self.shapes.iter().find(near).map(|o| o.3.as_str())
     }
@@ -149,11 +170,7 @@ fn search(board: &Board, i: usize, label: &Label, obstacles: &Obstacles) -> Opti
                     round(c.0 + ix as f64 * STEP_MM),
                     round(c.1 + iy as f64 * STEP_MM),
                 );
-                let l = Label {
-                    at,
-                    angle,
-                    ..label.clone()
-                };
+                let l = label.moved(at, angle);
                 let d = apart(&l.area(), &own);
                 if d < 0.0 || d > FAR_MM {
                     continue;
@@ -177,7 +194,13 @@ fn search(board: &Board, i: usize, label: &Label, obstacles: &Obstacles) -> Opti
 pub fn plan(board: &Board, request: &Value) -> Plan {
     let mut plan = Plan::default();
     let mut wanted: Vec<(usize, Value)> = Vec::new();
-    let asked = request["labels"].as_array().filter(|l| !l.is_empty());
+    let asked = request["labels"].as_array();
+    if asked.is_some_and(Vec::is_empty) {
+        plan.errors.push(
+            "The list of labels is empty. Leave it out to move every label that touches something."
+                .into(),
+        );
+    }
     if let Some(list) = asked {
         for l in list {
             let name = s(l, "reference").unwrap_or("");
@@ -190,6 +213,9 @@ pub fn plan(board: &Board, request: &Value) -> Plan {
                 (Some(i), None) if wanted.iter().any(|w| w.0 == i) => {
                     plan.errors.push(format!("{name} is in the list twice."))
                 }
+                (Some(i), None) if board.footprints[i].locked => plan
+                    .errors
+                    .push(format!("{name} is locked. Unlock it first.")),
                 (Some(i), None) => wanted.push((i, l.clone())),
                 (None, _) => plan
                     .errors
@@ -210,19 +236,52 @@ pub fn plan(board: &Board, request: &Value) -> Plan {
     } else {
         for (i, fp) in board.footprints.iter().enumerate() {
             let Some(l) = &fp.label else { continue };
-            if !fp.locked && Obstacles::new(board, &l.layer, &[i]).hit(l, 0.0).is_some() {
-                wanted.push((i, json!({})));
+            let obstacles = Obstacles::new(board, &l.layer, &[i]);
+            match obstacles.hit(l, 0.0) {
+                Some(what) if fp.locked => plan.warnings.push(format!(
+                    "The label of {} touches {what}, but the part is locked.",
+                    fp.reference
+                )),
+                Some(_) => wanted.push((i, json!({}))),
+                None => {}
             }
         }
     }
     if !plan.errors.is_empty() {
         return plan;
     }
-    let mut placed = board.clone();
-    let mut moving: Vec<usize> = wanted.iter().map(|w| w.0).collect();
+    let mut notes = std::mem::take(&mut plan.warnings);
     // Given places first, so that the search keeps clear of them.
     wanted.sort_by_key(|(_, l)| f(l, "x_mm").is_none());
-    for (i, l) in &wanted {
+    // A label without a clear place stays, so the others must be planned around it.
+    while let Some(stuck) = place_all(board, &wanted, &mut plan) {
+        let name = &board.footprints[stuck].reference;
+        let note = format!(
+            "There is no clear place near {name} for its label. Try a smaller size_mm, or give a place."
+        );
+        wanted.retain(|w| w.0 != stuck);
+        notes.push(note);
+        plan.ops.clear();
+        plan.warnings.clear();
+    }
+    plan.warnings.splice(0..0, notes);
+    plan.summary = match plan.ops.len() {
+        0 if asked.is_none() && plan.warnings.is_empty() => {
+            plan.warnings
+                .push("No label touches a pad, other silkscreen or the edge.".into());
+            "Move no labels".into()
+        }
+        1 => "Move 1 label".into(),
+        n => format!("Move {n} labels"),
+    };
+    plan
+}
+
+/// Plans every label in turn. Stops at one that finds no clear place and returns its part.
+fn place_all(board: &Board, wanted: &[(usize, Value)], plan: &mut Plan) -> Option<usize> {
+    let mut placed = board.clone();
+    let mut moving: Vec<usize> = wanted.iter().map(|w| w.0).collect();
+    for (i, l) in wanted {
         let fp = &board.footprints[*i];
         let name = &fp.reference;
         let Some(old) = &fp.label else { continue };
@@ -234,8 +293,7 @@ pub fn plan(board: &Board, request: &Value) -> Plan {
         let obstacles = Obstacles::new(&placed, &old.layer, &moving);
         let turn = f(l, "rotation_deg");
         if let (Some(x), Some(y)) = (f(l, "x_mm"), f(l, "y_mm")) {
-            new.at = (x, y);
-            new.angle = turn.unwrap_or(old.angle);
+            new = new.moved((x, y), turn.unwrap_or(old.angle));
             if let Some(what) = obstacles.hit(&new, 0.0) {
                 plan.warnings
                     .push(format!("The label of {name} touches {what} there."));
@@ -243,11 +301,7 @@ pub fn plan(board: &Board, request: &Value) -> Plan {
         } else if let Some(found) = search(&placed, *i, &new, &obstacles) {
             new = found;
         } else {
-            plan.warnings.push(format!(
-                "There is no clear place near {name} for its label. Try a smaller size_mm, or give a place."
-            ));
-            moving.retain(|m| m != i);
-            continue;
+            return Some(*i);
         }
         placed.footprints[*i].label = Some(new.clone());
         moving.retain(|m| m != i);
@@ -264,16 +318,7 @@ pub fn plan(board: &Board, request: &Value) -> Plan {
         }
         plan.ops.push(op);
     }
-    plan.summary = match plan.ops.len() {
-        0 if asked.is_none() && plan.warnings.is_empty() => {
-            plan.warnings
-                .push("No label touches a pad, other silkscreen or the edge.".into());
-            "Move no labels".into()
-        }
-        1 => "Move 1 label".into(),
-        n => format!("Move {n} labels"),
-    };
-    plan
+    None
 }
 
 /// Such as "label of R7 to 12, 5 at 90 deg".
@@ -357,6 +402,76 @@ mod tests {
         ] {
             assert_eq!(plan(&b, &json!({"labels": bad})).errors.len(), 1);
         }
+    }
+
+    #[test]
+    fn odd_boards_and_texts() {
+        // An L-shaped board: its lower right quarter is missing.
+        let l = r#"(gr_poly (pts (xy 0 0) (xy 30 0) (xy 30 11) (xy 13 11) (xy 13 20) (xy 0 20)) (layer "Edge.Cuts"))"#;
+        let text = |parts: &str| {
+            format!(r#"(kicad_pcb (version 20241229) (layers (0 "F.Cu" signal)) {l} {parts})"#)
+        };
+        let b = parse_board(&text(&part("R1", 20.0, "0 -3"))).unwrap();
+        let p = plan(&b, &json!({}));
+        assert!(
+            p.ops.len() == 1 && p.ops[0]["y_nm"].as_f64().unwrap() < 10.5e6,
+            "{p:?}"
+        );
+        // Board text that starts at its position covers the right side of it.
+        let gr = r#"(gr_text "POWER" (at 17 8) (layer "F.SilkS") (effects (font (size 1 1)) (justify left)))"#;
+        let b = parse_board(&text(&(part("R1", 10.0, "0 1.5") + gr))).unwrap();
+        let at = |x: f64| {
+            let r = json!({"labels": [{"reference": "R1", "x_mm": x, "y_mm": 8}]});
+            plan(&b, &r).warnings.len()
+        };
+        assert_eq!((at(15.5), at(21.0)), (0, 1));
+        // A moved text keeps its own alignment.
+        let left = part("R1", 10.0, "0 1.5")
+            .replace("(thickness 0.15))", "(thickness 0.15)) (justify left)");
+        let b = parse_board(&text(&left)).unwrap();
+        let r = json!({"labels": [{"reference": "R1", "x_mm": 10, "y_mm": 7, "rotation_deg": 0}]});
+        assert_eq!(plan(&b, &r).ops[0]["x_nm"], 8_925_000);
+    }
+
+    #[test]
+    fn locked_parts_and_empty_lists_are_left_alone() {
+        let mut b = board(&[part("R1", 10.0, "0 0")]);
+        b.footprints[0].locked = true;
+        let p = plan(&b, &json!({}));
+        assert!(
+            p.ops.is_empty() && p.warnings[0].contains("locked") && p.warnings.len() == 1,
+            "{p:?}"
+        );
+        let named = plan(&b, &json!({"labels": [{"reference": "R1"}]}));
+        assert!(named.errors[0].contains("Unlock"));
+        assert!(plan(&b, &json!({"labels": []})).errors[0].contains("empty"));
+    }
+
+    #[test]
+    fn labels_keep_clear_of_one_that_is_stuck() {
+        // R2's long label has no room, so it stays on R1's place of choice.
+        let long = part("R2_WITH_A_VERY_LONG_NAME_THAT_FITS_NOWHERE", 14.0, "0 1.5");
+        let b = board(&[part("R1", 10.0, "0 0"), long]);
+        let p = plan(&b, &json!({}));
+        assert!(
+            p.ops.len() == 1 && p.warnings[0].contains("no clear place"),
+            "{p:?}"
+        );
+        let mut after = b.clone();
+        let l = after.footprints[0].label.as_mut().unwrap();
+        l.at = (
+            p.ops[0]["x_nm"].as_f64().unwrap() / 1e6,
+            p.ops[0]["y_nm"].as_f64().unwrap() / 1e6,
+        );
+        l.angle = p.ops[0]["rotation_deg"].as_f64().unwrap();
+        let hit = Obstacles::new(&after, "F.SilkS", &[0])
+            .hit(l_of(&after), 0.0)
+            .map(str::to_string);
+        assert_eq!(hit, None);
+    }
+
+    fn l_of(b: &Board) -> &Label {
+        b.footprints[0].label.as_ref().unwrap()
     }
 
     #[test]

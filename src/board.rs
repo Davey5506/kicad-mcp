@@ -98,7 +98,7 @@ pub fn turn_nm(p: (i64, i64), center: (i64, i64), degrees: f64) -> (i64, i64) {
     (center.0 + x, center.1 + y)
 }
 
-/// A text on the silkscreen, centred on `at`.
+/// A text on the silkscreen.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Label {
     pub text: String,
@@ -108,19 +108,50 @@ pub struct Label {
     /// Letter width and height, in mm.
     pub size: (f64, f64),
     pub thickness: f64,
+    /// Which way the text goes from `at`, as -1, 0 or 1 to the right and down.
+    pub shift: (f64, f64),
 }
 
 impl Label {
-    /// About the area the text covers. Letters are at most as wide as their size.
-    pub fn area(&self) -> Shape {
-        let half = self.thickness / 2.0;
+    /// Half the width and height. Letters are at most as wide as their size.
+    fn half(&self) -> (f64, f64) {
+        let ink = self.thickness / 2.0;
         let lines = self.text.lines().count().max(1) as f64;
         let letters = self.text.lines().map(|l| l.chars().count()).max();
-        let x = letters.unwrap_or(0) as f64 * self.size.0 / 2.0 + half;
-        let y = self.size.1 * (lines * 1.6 - 0.6) / 2.0 + half;
+        let x = letters.unwrap_or(0) as f64 * self.size.0 / 2.0 + ink;
+        (x, self.size.1 * (lines * 1.6 - 0.6) / 2.0 + ink)
+    }
+
+    /// From `at` to the middle of the text.
+    fn to_middle(&self) -> (f64, f64) {
+        let (x, y) = self.half();
+        place((0.0, 0.0), self.angle, (self.shift.0 * x, self.shift.1 * y))
+    }
+
+    pub fn middle(&self) -> (f64, f64) {
+        let d = self.to_middle();
+        (self.at.0 + d.0, self.at.1 + d.1)
+    }
+
+    /// The same text, turned and with its middle at a point.
+    pub fn moved(&self, middle: (f64, f64), angle: f64) -> Label {
+        let mut l = Label {
+            angle,
+            ..self.clone()
+        };
+        let d = l.to_middle();
+        l.at = (middle.0 - d.0, middle.1 - d.1);
+        l
+    }
+
+    /// About the area the text covers.
+    pub fn area(&self) -> Shape {
+        let (x, y) = self.half();
         let corners = [(-x, -y), (x, -y), (x, y), (-x, y)];
         Shape {
-            points: corners.map(|p| place(self.at, self.angle, p)).to_vec(),
+            points: corners
+                .map(|p| place(self.middle(), self.angle, p))
+                .to_vec(),
             closed: true,
             filled: true,
             grow: 0.0,
@@ -147,6 +178,19 @@ impl Label {
             angle,
             size: (w, h),
             thickness: thickness.unwrap_or(0.15),
+            shift: {
+                let justify = effects.and_then(|e| e.child("justify"));
+                let has = |k: &str| {
+                    justify.is_some_and(|j| j.as_list().iter().any(|a| a.as_atom() == Some(k)))
+                };
+                let way = |plus: &str, minus: &str| f64::from(has(plus)) - f64::from(has(minus));
+                let across = way("left", "right");
+                // `top` hangs the text below the point.
+                (
+                    if has("mirror") { -across } else { across },
+                    way("top", "bottom"),
+                )
+            },
         })
     }
 }
@@ -311,6 +355,8 @@ pub struct Board {
     pub title: String,
     pub copper_layers: Vec<String>,
     pub footprints: Vec<Footprint>,
+    /// The board's edge and cutouts, those of footprints included.
+    pub edges: Vec<Shape>,
     /// Silkscreen that belongs to no footprint.
     pub silk: Vec<Silk>,
     pub tracks: Vec<Track>,
@@ -627,6 +673,11 @@ pub fn parse_board(text: &str) -> Result<Board, sexpr::ParseError> {
     }
     for item in root.as_list().iter().skip(1) {
         b.silk.extend(Silk::read(item, (0.0, 0.0), 0.0, "", ""));
+        let edge = |n: &Node, at, angle| {
+            let on_edge = n.value("layer") == Some("Edge.Cuts");
+            on_edge.then(|| shape::drawn(n, at, angle)).flatten()
+        };
+        b.edges.extend(edge(item, (0.0, 0.0), 0.0));
         match item.head() {
             Some("footprint") | Some("module") => {
                 let mut fp = footprint(item, &table);
@@ -637,6 +688,9 @@ pub fn parse_board(text: &str) -> Result<Board, sexpr::ParseError> {
                 let fab: Vec<Shape> = fab
                     .filter_map(|n| shape::drawn(n, (fp.x, fp.y), fp.rotation))
                     .collect();
+                let own = item.as_list().iter();
+                b.edges
+                    .extend(own.filter_map(|n| edge(n, (fp.x, fp.y), fp.rotation)));
                 for s in fab.iter().chain(fp.pads.iter().flat_map(|p| &p.copper)) {
                     for (x, y) in &s.points {
                         BBox::add(&mut fp.body, x - s.grow, y - s.grow);

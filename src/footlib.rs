@@ -421,27 +421,32 @@ fn trim(text: &str, items: &[Range<usize>], area: &BBox) -> Result<(Edits, usize
             continue;
         };
         let Some(shape) = drawn(&node, (0.0, 0.0), 0.0) else {
-            continue;
+            return Err(
+                "A silkscreen drawing could not be read. Use KiCad's footprint editor.".into(),
+            );
         };
         // The ink reaches past the drawn line.
-        let area = BBox {
-            min_x: area.min_x + shape.grow,
-            min_y: area.min_y + shape.grow,
-            max_x: area.max_x - shape.grow,
-            max_y: area.max_y - shape.grow,
+        let whole = area;
+        let within = |slack: f64| BBox {
+            min_x: area.min_x + shape.grow - slack,
+            min_y: area.min_y + shape.grow - slack,
+            max_x: area.max_x - shape.grow + slack,
+            max_y: area.max_y - shape.grow + slack,
         };
+        let (exact, area) = (within(0.0), within(SAME_MM));
         if shape.points.iter().all(|p| area.contains(p.0, p.1)) {
             continue;
         }
         count += 1;
-        let pairs = shape.points.windows(2);
-        let closing = [*shape.points.last().unwrap_or(&(0.0, 0.0)), shape.points[0]];
-        let mut sides = pairs
-            .map(|w| (w[0], w[1]))
-            .chain([(closing[0], closing[1])]);
+        let p = &shape.points;
+        let sides = p.windows(2).map(|w| (w[0], w[1]));
+        let closing = shape.closed.then(|| (p[p.len() - 1], p[0]));
+        let mut sides = sides.chain(closing);
+        // A filled circle is a point that has grown.
+        let dot = p.len() == 1 && shape.distance_to_box(whole) < 0.0;
         let kept = match node.is("fp_line") {
-            true => cut(shape.points[0], shape.points[1], &area),
-            false if sides.any(|(a, b)| cut(a, b, &area).is_some()) => {
+            true => cut(p[0], p[1], &exact).or_else(|| cut(p[0], p[1], &area)),
+            false if dot || sides.any(|(a, b)| cut(a, b, &area).is_some()) => {
                 return Err("A silkscreen arc, circle or area crosses silk_inside_mm, and only lines can be cut. Use KiCad's footprint editor.".into())
             }
             false => None,
@@ -862,6 +867,29 @@ mod tests {
             "\t(pad \"1\"",
             "\t(fp_circle (center 0 -1) (end 0.5 -1) (stroke (width 0.1)) (layer \"F.SilkS\"))\n\t(pad \"1\"",
         );
+        // A filled dot at the edge, a line that just fits, an arc around the box and a curve.
+        let with = |item: &str| {
+            text.replace(
+                "\t(pad \"1\"",
+                &format!("\t({item} (layer \"F.SilkS\"))\n\t(pad \"1\""),
+            )
+        };
+        let dot = with("fp_circle (center 0 -0.9) (end 0.3 -0.9) (width 0) (fill solid)");
+        assert!(change(&dot, "N", &[], Some(&area(-1.0))).is_err());
+        let fits = with("fp_line (start 0 -1.6) (end 1 -1.6) (width 0.12)");
+        assert!(change(&fits, "N", &[], Some(&area(-1.66)))
+            .unwrap()
+            .0
+            .contains("(start 0 -1.6) (end 1 -1.6)"));
+        let around = with("fp_arc (start -5.5 4) (mid 0 -9) (end 5.5 4) (width 0.1)");
+        assert!(!change(&around, "N", &[], Some(&area(-1.0)))
+            .unwrap()
+            .0
+            .contains("fp_arc"));
+        let old = with("fp_arc (start 0 0) (end 2 0) (angle -90) (width 0.12)");
+        assert!(change(&old, "N", &[], Some(&area(-1.0))).is_err());
+        let curve = with("fp_curve (pts (xy 0 0) (xy 1 -9) (xy 2 -9) (xy 3 0)) (width 0.1)");
+        assert!(change(&curve, "N", &[], Some(&area(-1.0))).is_err());
         assert!(change(&round, "N", &[], Some(&area(-1.0)))
             .unwrap_err()
             .contains("only lines"));

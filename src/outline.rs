@@ -407,7 +407,7 @@ fn fill(board: &Board, rules: &Rules, request: &Value, plan: &mut Plan) -> Resul
     }
     plan.ops.extend(ops);
     check(board, &shape, rules.edge_clearance(), plan);
-    if rules.custom_edge() {
+    if rules.has_custom(&["edge_clearance"]) {
         plan.warnings.push(
             "The project has custom edge clearance rules, which are not applied here. Use run_drc afterwards."
                 .into(),

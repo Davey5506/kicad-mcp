@@ -182,6 +182,8 @@ impl Machine {
         let stock = |sub: &str| self.stock_dir().map(|d| d.join(sub).display().to_string());
         if name.ends_with("_SYMBOL_DIR") {
             stock("symbols")
+        } else if name.ends_with("_FOOTPRINT_DIR") {
+            stock("footprints")
         } else if name.ends_with("_TEMPLATE_DIR") {
             stock("template")
         } else if name.ends_with("_3RD_PARTY") {
@@ -260,27 +262,56 @@ fn read_table(
     }
 }
 
-/// Reads the project's library table, then the user's.
+/// Which of KiCad's two sets of libraries to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Symbols,
+    Footprints,
+}
+
+impl Kind {
+    pub fn table(self) -> &'static str {
+        match self {
+            Kind::Symbols => "sym-lib-table",
+            Kind::Footprints => "fp-lib-table",
+        }
+    }
+
+    /// The stock folder, and what its libraries end in.
+    fn stock(self) -> (&'static str, &'static [&'static str]) {
+        match self {
+            Kind::Symbols => ("symbols", &["kicad_sym", "kicad_symdir"]),
+            Kind::Footprints => ("footprints", &["pretty"]),
+        }
+    }
+}
+
+/// Reads the project's symbol library table, then the user's.
 pub fn libraries(m: &Machine, project_dir: Option<&Path>) -> Libraries {
+    libraries_of(m, project_dir, Kind::Symbols)
+}
+
+pub fn libraries_of(m: &Machine, project_dir: Option<&Path>, kind: Kind) -> Libraries {
     let mut out = Libraries::default();
     if let Some(d) = project_dir {
-        read_table(m, &d.join("sym-lib-table"), project_dir, 0, &mut out);
+        read_table(m, &d.join(kind.table()), project_dir, 0, &mut out);
     }
     let own = out.list.len();
     if let Some(c) = m.config_dir() {
-        read_table(m, &c.join("sym-lib-table"), project_dir, 0, &mut out);
+        read_table(m, &c.join(kind.table()), project_dir, 0, &mut out);
     }
     if out.list.len() == own {
         // KiCad has not been set up here yet: use what it ships with.
         if let Some(s) = m.stock_dir() {
-            let mut files: Vec<PathBuf> = std::fs::read_dir(s.join("symbols"))
+            let (folder, endings) = kind.stock();
+            let mut files: Vec<PathBuf> = std::fs::read_dir(s.join(folder))
                 .into_iter()
                 .flatten()
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| {
                     p.extension()
-                        .is_some_and(|e| e == "kicad_sym" || e == "kicad_symdir")
+                        .is_some_and(|e| endings.iter().any(|x| e == *x))
                 })
                 .collect();
             files.sort();
@@ -385,7 +416,7 @@ fn index(texts: Vec<String>) -> Result<Content, String> {
     })
 }
 
-fn stamp(path: &Path) -> Option<SystemTime> {
+pub(crate) fn stamp(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).ok()?.modified().ok()
 }
 
@@ -393,14 +424,14 @@ type Cached = (Option<SystemTime>, Arc<Entries>);
 
 /// What a search needs from a library, kept so the files are read once.
 #[derive(Debug)]
-struct Entries(Vec<Found>);
+pub(crate) struct Entries(pub Vec<Found>);
 
-#[derive(Debug, Clone)]
-struct Found {
-    name: String,
-    description: String,
-    keywords: String,
-    power: bool,
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Found {
+    pub name: String,
+    pub description: String,
+    pub keywords: String,
+    pub power: bool,
 }
 
 fn read_content(lib: &Library) -> Result<Content, String> {
@@ -477,6 +508,8 @@ fn rank(lib: &str, f: &Found, words: &[String]) -> Option<(u32, usize)> {
             0
         } else if name.starts_with(w.as_str()) {
             2
+        } else if name.split(['_', '-', ' ']).any(|part| part == w) {
+            3 // 0603 in R_0603_1608Metric, not in R_0201_0603Metric
         } else if name.contains(w.as_str()) {
             4
         } else if keywords.split([' ', ',']).any(|k| k == w) {
@@ -493,11 +526,42 @@ fn rank(lib: &str, f: &Found, words: &[String]) -> Option<(u32, usize)> {
     if lib != "Device" {
         score += 1;
     }
+    // Libraries added by a plugin come after KiCad's own.
+    if lib.starts_with("PCM_") {
+        score += 1;
+    }
     Some((score, f.name.len()))
 }
 
 /// Finds symbols whose name, keywords, description or library hold every word.
 pub fn search(libs: &Libraries, query: &str, limit: usize) -> Value {
+    let (total, hits) = find(libs, query, limit, entries);
+    let symbols: Vec<Value> = hits
+        .iter()
+        .map(|(lib, f)| {
+            let mut v =
+                json!({ "lib_id": format!("{lib}:{}", f.name), "description": f.description });
+            if f.power {
+                v["power"] = json!(true);
+            }
+            v
+        })
+        .collect();
+    let mut out = json!({ "total": total, "symbols": symbols });
+    if libs.list.is_empty() {
+        out["problem"] = json!("No KiCad symbol libraries were found on this computer.");
+    }
+    out
+}
+
+/// The best `limit` hits for a query with their library, and how many there are.
+/// `read` gives a library's contents.
+pub(crate) fn find(
+    libs: &Libraries,
+    query: &str,
+    limit: usize,
+    read: impl Fn(&Library) -> Option<Arc<Entries>> + Sync,
+) -> (usize, Vec<(String, Found)>) {
     let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     // The stock libraries are over 200 MB, so read them side by side.
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -508,7 +572,7 @@ pub fn search(libs: &Libraries, query: &str, limit: usize) -> Value {
             s.spawn(|| loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some(lib) = libs.list.get(i) else { break };
-                if let (Some(e), Ok(mut all)) = (entries(lib), all.lock()) {
+                if let (Some(e), Ok(mut all)) = (read(lib), all.lock()) {
                     all.push((i, e));
                 }
             });
@@ -525,23 +589,11 @@ pub fn search(libs: &Libraries, query: &str, limit: usize) -> Value {
         }
     }
     hits.sort_by(|a, b| (a.0, a.1, &a.2.name).cmp(&(b.0, b.1, &b.2.name)));
-    let symbols: Vec<Value> = hits
-        .iter()
-        .take(limit)
-        .map(|(_, lib, f)| {
-            let mut v =
-                json!({ "lib_id": format!("{lib}:{}", f.name), "description": f.description });
-            if f.power {
-                v["power"] = json!(true);
-            }
-            v
-        })
+    let best = hits.iter().take(limit);
+    let best = best
+        .map(|(_, lib, f)| (lib.to_string(), (*f).clone()))
         .collect();
-    let mut out = json!({ "total": hits.len(), "symbols": symbols });
-    if libs.list.is_empty() {
-        out["problem"] = json!("No KiCad symbol libraries were found on this computer.");
-    }
-    out
+    (hits.len(), best)
 }
 
 /// A symbol ready to embed in a schematic.

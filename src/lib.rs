@@ -10,6 +10,7 @@ pub mod compat;
 pub mod design;
 pub mod draw;
 pub mod edit;
+pub mod footlib;
 pub mod install;
 pub mod netlist;
 pub mod outline;
@@ -334,6 +335,21 @@ impl PySchematic {
 
     fn symbol(&self, py: Python<'_>, lib_id: &str) -> PyResult<String> {
         answer(py.detach(|| self.context.symbol(lib_id)))
+    }
+
+    fn search_footprints(&self, py: Python<'_>, query: &str, limit: usize) -> String {
+        py.detach(|| self.context.search_footprints(query, limit))
+            .to_string()
+    }
+
+    fn footprint(&self, py: Python<'_>, footprint: &str, limit: usize) -> PyResult<String> {
+        answer(py.detach(|| self.context.footprint(footprint, limit)))
+    }
+
+    fn copy_footprint(&self, py: Python<'_>, request: &str, dry_run: bool) -> PyResult<String> {
+        let request = serde_json::from_str(request)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("Bad request: {e}")))?;
+        answer(py.detach(|| self.context.copy_footprint(&request, dry_run)))
     }
 
     #[pyo3(signature = (*, name = None, folder = None, title = None, paper = "A4"))]

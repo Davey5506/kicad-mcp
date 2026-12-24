@@ -63,7 +63,8 @@ Schematics are made and changed in their files, so KiCad need not be running.
 To draw one: `create_schematic` for a new project, `search_symbols` and
 `get_symbol` to pick parts and learn their pins, then one `edit_schematic` call
 with all parts and all nets together, because parts are placed by what they
-connect to. Leave positions out unless the user cares about them. Look at the
+connect to. `search_footprints` and `get_footprint` find the footprint for a part, and
+`copy_footprint` makes a version with other holes or pads. Leave positions out unless the user cares about them. Look at the
 result with `view_schematic`, check it with `run_erc` and fix what either shows.
 Give every net that matters a name, supply each power net from somewhere
 (power_flag=true where power enters through a connector) and mark unused pins
@@ -138,6 +139,15 @@ class PartUpdate(BaseModel):
     y_mm: float | None = None
     rotation_deg: Literal[0, 90, 180, 270] | None = None
     mirror: Literal["x", "y"] | None = None
+
+
+class PadChange(BaseModel):
+    """New holes or sizes for the pads that fit both pads and hole_mm. Without either, for all pads."""
+
+    pads: list[str] = Field([], description="Pad numbers, such as 1 or 19. Every pad with that number is changed")
+    hole_mm: float | None = Field(None, description="Only pads whose round hole has this diameter now")
+    new_hole_mm: float | None = Field(None, description="New hole diameter. Pads without a hole are skipped")
+    new_size_mm: tuple[float, float] | None = Field(None, description="New width and height of the copper")
 
 
 class NetPins(BaseModel):
@@ -766,6 +776,39 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
         """Show a library symbol's pins by unit, with number, name, type and side, and its default
         footprint and datasheet. Read this before connecting a part. lib_id: such as Device:R."""
         return ask(lambda: schematic(project).symbol(lib_id))
+
+    @server.tool(title="Search footprints", annotations=READ_ONLY)
+    def search_footprints(query: str, limit: int = 15, project: str | None = None) -> dict[str, Any]:
+        """Search the installed and project footprint libraries by name, tag and description. Every
+        word must match. query: such as "0603 resistor", "sot-23-5" or "usb c 16p"."""
+        return ask(lambda: schematic(project).search_footprints(query, max(1, limit)))
+
+    @server.tool(title="Footprint details", annotations=READ_ONLY)
+    def get_footprint(footprint: str, limit: int = 100, project: str | None = None) -> dict[str, Any]:
+        """Show a library footprint: each pad's number, position, size, hole and layers, the size of
+        its courtyard, and notes where its holes break the project's rules. Compare it with the
+        maker's drawing, and its pad numbers with the symbol's pins. footprint: such as
+        Resistor_SMD:R_0603_1608Metric. limit: most pads to return."""
+        return ask(lambda: schematic(project).footprint(footprint, max(1, limit)))
+
+    @server.tool(title="Copy footprint", annotations=WRITE_FILES)
+    def copy_footprint(
+        source: str,
+        name: str | None = None,
+        changes: list[PadChange] | None = None,
+        library: str | None = None,
+        project: str | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Copy a footprint into the project's own library, with other hole or pad sizes if asked,
+        such as larger thermal vias for a cheaper board. The original stays as it is, and a
+        footprint that exists is never replaced. source: such as RF_Module:ESP32-C3-WROOM-02.
+        name: the copy's name, by default the same. library: by default named after the project;
+        made and added to the project's library table if needed. Parts do not use the copy until
+        their footprint is set with edit_schematic."""
+        request = {"source": source, "name": name, "library": library}
+        request["changes"] = [c.model_dump(exclude_none=True) for c in changes or []]
+        return ask(lambda: schematic(project).copy_footprint(json.dumps(request), dry_run))
 
     @server.tool(title="Create schematic", annotations=WRITE_FILES)
     def create_schematic(

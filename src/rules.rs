@@ -14,6 +14,13 @@ use crate::table::{num, table, Select};
 const EDGE_CLEARANCE_MM: f64 = 0.5;
 const EDGE_WIDTH_MM: f64 = 0.05;
 
+/// KiCad's own minimums for a new project, in mm.
+const DEFAULTS: [(&str, f64); 3] = [
+    ("min_through_hole_diameter", 0.3),
+    ("min_hole_to_hole", 0.25),
+    ("min_via_annular_width", 0.1),
+];
+
 /// Net class columns, with their names in the project file and in the live answer.
 const CLASS: [(&str, &str, &str); 6] = [
     ("clearance_mm", "clearance", "clearance_nm"),
@@ -34,7 +41,8 @@ pub struct Rules {
     nets: Value,
     /// Name, layer, constraints and condition of each custom rule.
     custom: Vec<[Option<String>; 4]>,
-    problems: Vec<String>,
+    /// What could not be read.
+    pub problems: Vec<String>,
 }
 
 impl Rules {
@@ -78,11 +86,21 @@ impl Rules {
         f(&self.settings["rules"], "min_copper_edge_clearance").unwrap_or(EDGE_CLEARANCE_MM)
     }
 
-    /// Whether custom rules change how close copper may come to the edge.
-    pub fn custom_edge(&self) -> bool {
-        self.custom
-            .iter()
-            .any(|r| r.iter().flatten().any(|v| v.contains("edge_clearance")))
+    /// One of the board's minimums, by its name in the project file. KiCad uses its
+    /// default for one that is not set. None when it is zero.
+    pub fn minimum(&self, name: &str) -> Option<f64> {
+        f(&self.settings["rules"], name)
+            .or_else(|| DEFAULTS.iter().find(|d| d.0 == name).map(|d| d.1))
+            .filter(|v| *v > 0.0)
+    }
+
+    /// Whether a custom rule sets one of these constraints.
+    pub fn has_custom(&self, constraints: &[&str]) -> bool {
+        self.custom.iter().any(|r| {
+            r[2].iter()
+                .flat_map(|c| c.split("; "))
+                .any(|c| constraints.contains(&c.split(' ').next().unwrap_or("")))
+        })
     }
 
     /// The line width for the board outline, in mm.
@@ -329,7 +347,7 @@ mod tests {
                 custom: custom(text).unwrap(),
                 ..Default::default()
             };
-            assert_eq!(r.custom_edge(), found);
+            assert_eq!(r.has_custom(&["edge_clearance"]), found);
         }
         let row: Vec<&str> = c[0].iter().map(|v| v.as_deref().unwrap()).collect();
         assert_eq!(

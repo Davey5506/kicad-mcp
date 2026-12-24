@@ -28,6 +28,9 @@ into a folder outside the repo, then
 `KICAD_DEMO_DIR=<folder> cargo test --release --test demo_projects -- --ignored --nocapture`.
 It must report no errors. Do not commit the demo files.
 
+When you change `footlib.rs`, run `KICAD_FOOTPRINT_DIR=<KiCad's footprints folder> cargo test --release --test stock_footprints -- --ignored --nocapture`.
+It copies every stock footprint and checks that only the holes changed.
+
 ## Netlist rules learned from KiCad's output
 
 * Pins join a wire only at its ends; wire ends, junctions and labels join anywhere along it.
@@ -47,6 +50,11 @@ It must report no errors. Do not commit the demo files.
 * A field's text angle and justification are stored relative to its symbol's rotation.
 * KiCad 10's global `sym-lib-table` can hold one row of type `Table` that points to the stock table.
 * KiCad 10 installs on Ubuntu from `ppa:kicad/kicad-10.0-releases`. `kicad-cli sch export netlist` is the best check of the reader and of drawn sheets.
+
+## Footprints
+
+* `footlib.rs` copies a footprint by splicing its text, so everything it does not know stays. It never writes outside the project's own library and never replaces a footprint.
+* KiCad reads a project's `fp-lib-table` when the project opens. A library added later is not seen until the project is reopened; new footprints in a known library are.
 
 ## Board facts learned from KiCad's files
 

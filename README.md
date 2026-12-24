@@ -64,6 +64,9 @@ what they draw. They have not been tried on Windows or with KiCad 9.
 | `run_erc` | KiCad's electrical rules check on the saved schematic, of the open project or another. |
 | `search_symbols` | Finds symbols in the installed and project libraries. |
 | `get_symbol` | One symbol's pins, units, default footprint and datasheet. |
+| `search_footprints` | Finds footprints in the installed and project libraries. |
+| `get_footprint` | One footprint's pads, holes and size, and whether its holes keep the project's rules. |
+| `copy_footprint` | Copies a footprint into the project's library, with other hole or pad sizes. |
 | `create_schematic` | Starts a project with an empty schematic. Never replaces one. |
 | `read_schematic` | What is on a sheet: parts, positions and the net of every pin. |
 | `edit_schematic` | Adds, connects, changes, moves and removes parts on a sheet, in one step. |

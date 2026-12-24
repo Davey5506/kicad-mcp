@@ -1,6 +1,7 @@
 """Schematic tools through the server, with small libraries and no KiCad."""
 
 import asyncio
+import json
 import shutil
 from pathlib import Path
 
@@ -115,3 +116,48 @@ def test_view_returns_a_picture(server, project, monkeypatch):
     out = call(server, "view_schematic", project=project)
     (picture,) = out.content
     assert picture.mime_type == "image/png" and len(picture.data) > 100
+
+
+MODULE = """(footprint "MOD"
+	(version 20260206)
+	(layer "F.Cu")
+	(descr "Radio module")
+	(pad "1" smd rect (at -2 0) (size 1 0.5) (layers "F.Cu"))
+	(pad "9" thru_hole circle (at 0 0) (size 0.6 0.6) (drill 0.2) (layers "*.Cu"))
+)
+"""
+
+
+def test_footprint_tools_copy_into_the_project(server, project):
+    folder = Path(project).parent
+    source = folder.parent / "rf.pretty"
+    source.mkdir()
+    (source / "MOD.kicad_mod").write_text(MODULE)
+    (folder / "fp-lib-table").write_text(
+        f'(fp_lib_table (version 7) (lib (name "rf")(type "KiCad")(uri "{source.as_posix()}")(options "")(descr "")))'
+    )
+    rules = {"board": {"design_settings": {"rules": {"min_through_hole_diameter": 0.3}}}}
+    Path(project).write_text(json.dumps(rules))
+
+    found = call(server, "search_footprints", query="radio rf:mod", project=project).structured_content
+    assert found["rows"][0][0] == "rf:MOD"
+    shown = call(server, "get_footprint", footprint="rf:MOD", project=project).structured_content
+    assert shown["holes_mm"] == {"0.2": 1} and "0.3 mm minimum" in shown["notes"][0]
+
+    changes = [{"hole_mm": 0.2, "new_hole_mm": 0.3}]
+    args = {"source": "rf:MOD", "name": "MOD_big", "changes": changes, "project": project}
+    assert call(server, "copy_footprint", dry_run=True, **args).structured_content["applied"] is False
+    assert not (folder / "amp.pretty").exists()
+    made = call(server, "copy_footprint", **args).structured_content
+    assert made["footprint"] == "amp:MOD_big" and made["notes"] == []
+    assert "(drill 0.3)" in (folder / "amp.pretty" / "MOD_big.kicad_mod").read_text()
+    with pytest.raises(ToolError, match="already has"):
+        call(server, "copy_footprint", **args)
+
+    # A part can use it, and a name that does not exist is pointed out.
+    def add(reference, footprint):
+        part = {"lib_id": "parts:R", "reference": reference, "footprint": footprint}
+        return call(server, "edit_schematic", add=[part], project=project).structured_content
+
+    assert not any("footprint" in w for w in add("R1", "amp:MOD_big")["warnings"])
+    assert any("Close names: MOD_big" in w for w in add("R2", "amp:MOD")["warnings"])

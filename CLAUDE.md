@@ -92,3 +92,7 @@ It copies every stock footprint and checks that only the holes changed.
 
 * `labels.rs` finds clear places for reference texts. Text areas are estimates on the wide side; `run_drc` has the last word. It judges parts by `Footprint.body` (pads and fab outline), because a courtyard can include room kept free, such as for an antenna.
 * A rule check runs on a copy of the project without its libraries, so `checks::stage` points `${KIPRJMOD}` in the library tables to the real project.
+
+## Courtyards
+
+* `courtyard.rs` compares the real outlines, per side of the board, as KiCad's rule check does. `Footprint.courtyard` is only the box around them: use it for sizes and as a quick first test. When the overlap test changes, scatter the parts of KiCad's demo boards and compare the pairs with `kicad-cli pcb drc`. Its report stops at 199 of a kind.

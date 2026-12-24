@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use crate::courtyard::{self, Ring};
 use crate::sexpr::{self, Node};
 use crate::shape::{self, Shape};
 use crate::zone::Zone;
@@ -259,6 +260,8 @@ pub struct Footprint {
     pub silk: Vec<Silk>,
     /// Courtyard extent relative to the footprint, before rotation.
     pub courtyard: Option<BBox>,
+    /// The courtyards' outlines, likewise.
+    pub rings: Vec<Ring>,
 }
 
 impl Footprint {
@@ -561,6 +564,7 @@ fn footprint(node: &Node, table: &HashMap<String, String>) -> Footprint {
             .collect(),
         body: None,
         courtyard: courtyard(node),
+        rings: courtyard::read(node),
     }
 }
 

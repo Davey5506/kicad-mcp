@@ -39,6 +39,7 @@ fn inside(edges: &[(Point, Point)], p: Point) -> bool {
 /// What a label must stay clear of, with names for messages.
 struct Obstacles {
     shapes: Vec<(Shape, Point, f64, String)>,
+    outline: Option<BBox>,
     /// Lines of the board's edge, if they tell inside from outside.
     edges: Vec<(Point, Point)>,
 }
@@ -92,15 +93,26 @@ impl Obstacles {
                 edges.push((*a, *b));
             }
         }
-        // An outline with gaps would put every part outside.
-        let on = board
-            .footprints
+        // An outline with gaps does not tell inside from outside.
+        let open = board
+            .edges
             .iter()
-            .filter(|f| inside(&edges, (f.x, f.y)));
-        if on.count() * 2 < board.footprints.len() {
+            .filter(|e| !e.closed && e.points.len() > 1);
+        let ends: Vec<Point> = open
+            .flat_map(|e| [e.points[0], e.points[e.points.len() - 1]])
+            .collect();
+        let met = |i: usize| {
+            let near = |q: &Point| (q.0 - ends[i].0).hypot(q.1 - ends[i].1) < 0.01;
+            ends.iter().enumerate().any(|(j, q)| j != i && near(q))
+        };
+        if !(0..ends.len()).all(met) {
             edges.clear();
         }
-        Obstacles { shapes, edges }
+        Obstacles {
+            shapes,
+            outline: board.outline,
+            edges,
+        }
     }
 
     /// What a label is closer to than `gap`.
@@ -108,7 +120,10 @@ impl Obstacles {
         let area = label.area();
         let middle = label.middle();
         let half = (area.points[0].0 - middle.0).hypot(area.points[0].1 - middle.1);
-        if !self.edges.is_empty() && !inside(&self.edges, middle) {
+        let boxed = |b: &BBox| area.points.iter().all(|p| b.contains(p.0, p.1));
+        if self.outline.as_ref().is_some_and(|b| !boxed(b))
+            || !self.edges.is_empty() && !inside(&self.edges, middle)
+        {
             return Some("the board's edge");
         }
         let near = |(shape, c, r, _): &&(Shape, Point, f64, String)| {
@@ -417,6 +432,13 @@ mod tests {
             p.ops.len() == 1 && p.ops[0]["y_nm"].as_f64().unwrap() < 10.5e6,
             "{p:?}"
         );
+        // With a gap in the outline, its extent still counts.
+        let gap = text(&part("R1", 10.0, "0 1.5")).replace(
+            l,
+            r#"(gr_line (start 0 0) (end 30 0) (layer "Edge.Cuts")) (gr_line (start 30 1) (end 30 20) (layer "Edge.Cuts"))"#,
+        );
+        let r = json!({"labels": [{"reference": "R1", "x_mm": 40, "y_mm": 8}]});
+        assert_eq!(plan(&parse_board(&gap).unwrap(), &r).warnings.len(), 1);
         // Board text that starts at its position covers the right side of it.
         let gr = r#"(gr_text "POWER" (at 17 8) (layer "F.SilkS") (effects (font (size 1 1)) (justify left)))"#;
         let b = parse_board(&text(&(part("R1", 10.0, "0 1.5") + gr))).unwrap();

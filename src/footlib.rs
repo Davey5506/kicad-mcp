@@ -11,12 +11,11 @@ use std::time::SystemTime;
 
 use serde_json::{json, Value};
 
-use crate::board::{courtyard, BBox};
+use crate::board::courtyard;
 use crate::edit::{f, s};
 use crate::rules::Rules;
 use crate::schfile::write;
 use crate::sexpr::{self, item_spans, quote, Node};
-use crate::shape::drawn;
 use crate::symlib::{find, stamp, Entries, Found, Libraries, Library};
 use crate::table::{num, table};
 
@@ -381,105 +380,7 @@ fn value_span(text: &str, items: &[Range<usize>], head: &str, i: usize) -> Optio
 }
 
 /// The footprint's text under a new name and with the changes made.
-/// The part of a line inside a box, or None when all of it is outside.
-fn cut(a: (f64, f64), b: (f64, f64), area: &BBox) -> Option<((f64, f64), (f64, f64))> {
-    let d = (b.0 - a.0, b.1 - a.1);
-    let (mut from, mut to) = (0.0f64, 1.0f64);
-    for (start, step, low, high) in [
-        (a.0, d.0, area.min_x, area.max_x),
-        (a.1, d.1, area.min_y, area.max_y),
-    ] {
-        if step == 0.0 {
-            if start < low || start > high {
-                return None;
-            }
-            continue;
-        }
-        let (t, u) = ((low - start) / step, (high - start) / step);
-        from = from.max(t.min(u));
-        to = to.min(t.max(u));
-    }
-    let at = |t: f64| match t {
-        0.0 => a,
-        1.0 => b,
-        t => (a.0 + t * d.0, a.1 + t * d.1),
-    };
-    (from < to).then(|| (at(from), at(to)))
-}
-
-/// Edits that keep the silkscreen drawings inside a box, and how many they change.
-fn trim(text: &str, items: &[Range<usize>], area: &BBox) -> Result<(Edits, usize), String> {
-    let mut edits = Vec::new();
-    let mut count = 0;
-    for span in items {
-        let node = sexpr::parse(&text[span.clone()]).ok();
-        let Some(node) = node.filter(|n| {
-            n.head()
-                .is_some_and(|h| h.starts_with("fp_") && h != "fp_text")
-                && n.value("layer").is_some_and(|l| l.ends_with(".SilkS"))
-        }) else {
-            continue;
-        };
-        let Some(shape) = drawn(&node, (0.0, 0.0), 0.0) else {
-            return Err(
-                "A silkscreen drawing could not be read. Use KiCad's footprint editor.".into(),
-            );
-        };
-        // The ink reaches past the drawn line.
-        let whole = area;
-        let within = |slack: f64| BBox {
-            min_x: area.min_x + shape.grow - slack,
-            min_y: area.min_y + shape.grow - slack,
-            max_x: area.max_x - shape.grow + slack,
-            max_y: area.max_y - shape.grow + slack,
-        };
-        let (exact, area) = (within(0.0), within(SAME_MM));
-        if shape.points.iter().all(|p| area.contains(p.0, p.1)) {
-            continue;
-        }
-        count += 1;
-        let p = &shape.points;
-        let sides = p.windows(2).map(|w| (w[0], w[1]));
-        let closing = shape.closed.then(|| (p[p.len() - 1], p[0]));
-        let mut sides = sides.chain(closing);
-        // A filled circle is a point that has grown.
-        let dot = p.len() == 1 && shape.distance_to_box(whole) < 0.0;
-        let kept = match node.is("fp_line") {
-            true => cut(p[0], p[1], &exact).or_else(|| cut(p[0], p[1], &area)),
-            false if dot || sides.any(|(a, b)| cut(a, b, &area).is_some()) => {
-                return Err("A silkscreen arc, circle or area crosses silk_inside_mm, and only lines can be cut. Use KiCad's footprint editor.".into())
-            }
-            false => None,
-        };
-        let Some((a, b)) = kept else {
-            let start = text[..span.start].trim_end().len();
-            edits.push((start..span.end, String::new()));
-            continue;
-        };
-        let parts = item_spans(text, span.start).map_err(|e| e.to_string())?;
-        for (head, i, v) in [
-            ("start", 1, a.0),
-            ("start", 2, a.1),
-            ("end", 1, b.0),
-            ("end", 2, b.1),
-        ] {
-            let at =
-                value_span(text, &parts, head, i).ok_or("A silkscreen line could not be read.")?;
-            let v = (v * 1e6).round() / 1e6;
-            edits.push((at, format!("{v}")));
-        }
-    }
-    Ok((edits, count))
-}
-
-type Edits = Vec<(Range<usize>, String)>;
-
-fn change(
-    text: &str,
-    name: &str,
-    changes: &[Value],
-    silk: Option<&BBox>,
-) -> Result<(String, Vec<String>), String> {
+fn change(text: &str, name: &str, changes: &[Value]) -> Result<(String, Vec<String>), String> {
     let bad = |e: sexpr::ParseError| e.to_string();
     let open = text.find('(').ok_or("The footprint file is empty.")?;
     let items = item_spans(text, open).map_err(bad)?;
@@ -579,14 +480,6 @@ fn change(
             ));
         }
         done.push(format!("{n} pads: {}", label(c)));
-    }
-    if let Some(area) = silk {
-        let (more, n) = trim(text, &items, area)?;
-        if n == 0 {
-            return Err("All silkscreen drawings are inside silk_inside_mm already.".into());
-        }
-        edits.extend(more);
-        done.push(format!("{n} silkscreen drawings cut or removed"));
     }
     edits.sort_by_key(|(r, _)| r.start);
     let mut out = String::with_capacity(text.len() + 64);
@@ -729,19 +622,7 @@ pub fn copy(
         ));
     }
     let (text, _) = load(&from)?;
-    let silk = match request["silk_inside_mm"].as_array() {
-        None => None,
-        Some(v) => match v.iter().filter_map(Value::as_f64).collect::<Vec<_>>()[..] {
-            [x1, y1, x2, y2] if x1 != x2 && y1 != y2 => Some(BBox {
-                min_x: x1.min(x2),
-                min_y: y1.min(y2),
-                max_x: x1.max(x2),
-                max_y: y1.max(y2),
-            }),
-            _ => return Err("silk_inside_mm needs two different corners: x1, y1, x2, y2.".into()),
-        },
-    };
-    let (new, done) = change(&text, &name, &changes, silk.as_ref())?;
+    let (new, done) = change(&text, &name, &changes)?;
     let node = sexpr::parse(&new).map_err(|e| e.to_string())?;
     let id = format!("{library}:{name}");
     if !dry_run {
@@ -847,55 +728,6 @@ mod tests {
     }
 
     #[test]
-    fn cuts_silkscreen_to_a_box() {
-        let text = MODULE.replace(
-            "\t(pad \"1\"",
-            "\t(fp_line (start -2 -3) (end -2 1) (stroke (width 0.2)) (layer \"F.SilkS\") (uuid \"a\"))\n\t(fp_line (start -2 -3) (end 2 -3) (stroke (width 0.2)) (layer \"F.SilkS\") (uuid \"b\"))\n\t(fp_line (start -2 -3) (end 2 -3) (stroke (width 0.2)) (layer \"F.Fab\") (uuid \"c\"))\n\t(pad \"1\"",
-        );
-        let area = |y: f64| BBox {
-            min_x: -5.0,
-            min_y: y,
-            max_x: 5.0,
-            max_y: 5.0,
-        };
-        let (new, done) = change(&text, "N", &[], Some(&area(-1.0))).unwrap();
-        assert_eq!(done, ["2 silkscreen drawings cut or removed"]);
-        assert!(new.contains("(start -2 -0.9) (end -2 1)"), "{new}");
-        assert!(!new.contains("\"b\"") && new.contains("\"c\""));
-        assert!(change(&text, "N", &[], Some(&area(-4.0))).is_err());
-        let round = text.replace(
-            "\t(pad \"1\"",
-            "\t(fp_circle (center 0 -1) (end 0.5 -1) (stroke (width 0.1)) (layer \"F.SilkS\"))\n\t(pad \"1\"",
-        );
-        // A filled dot at the edge, a line that just fits, an arc around the box and a curve.
-        let with = |item: &str| {
-            text.replace(
-                "\t(pad \"1\"",
-                &format!("\t({item} (layer \"F.SilkS\"))\n\t(pad \"1\""),
-            )
-        };
-        let dot = with("fp_circle (center 0 -0.9) (end 0.3 -0.9) (width 0) (fill solid)");
-        assert!(change(&dot, "N", &[], Some(&area(-1.0))).is_err());
-        let fits = with("fp_line (start 0 -1.6) (end 1 -1.6) (width 0.12)");
-        assert!(change(&fits, "N", &[], Some(&area(-1.66)))
-            .unwrap()
-            .0
-            .contains("(start 0 -1.6) (end 1 -1.6)"));
-        let around = with("fp_arc (start -5.5 4) (mid 0 -9) (end 5.5 4) (width 0.1)");
-        assert!(!change(&around, "N", &[], Some(&area(-1.0)))
-            .unwrap()
-            .0
-            .contains("fp_arc"));
-        let old = with("fp_arc (start 0 0) (end 2 0) (angle -90) (width 0.12)");
-        assert!(change(&old, "N", &[], Some(&area(-1.0))).is_err());
-        let curve = with("fp_curve (pts (xy 0 0) (xy 1 -9) (xy 2 -9) (xy 3 0)) (width 0.1)");
-        assert!(change(&curve, "N", &[], Some(&area(-1.0))).is_err());
-        assert!(change(&round, "N", &[], Some(&area(-1.0)))
-            .unwrap_err()
-            .contains("only lines"));
-    }
-
-    #[test]
     fn copies_with_new_holes_and_lists_the_library() {
         let (_t, libs, project) = setup("copy");
         let r = json!({"source": "RF:MOD", "name": "MOD_0.3", "changes": [{"hole_mm": 0.2, "new_hole_mm": 0.3}]});
@@ -935,7 +767,7 @@ mod tests {
     #[test]
     fn changes_pad_sizes_by_name() {
         let changes = [json!({"pads": ["9"], "new_hole_mm": 0.6, "new_size_mm": [1, 1]})];
-        let (new, done) = change(MODULE, "X", &changes, None).unwrap();
+        let (new, done) = change(MODULE, "X", &changes).unwrap();
         assert_eq!(done, ["2 pads: hole 0.6 mm, size 1 x 1 mm"]);
         let p = pads(&sexpr::parse(&new).unwrap());
         assert_eq!((p[1].size, p[1].hole), ((1.0, 1.0), Some((0.6, 0.6))));
@@ -952,7 +784,7 @@ mod tests {
             (json!({"pads": ["1"], "new_hole_mm": 0.3}), "No pad fits"),
             (json!({"hole_mm": 0.9, "new_hole_mm": 1}), "No pad fits"),
         ] {
-            let e = change(MODULE, "X", std::slice::from_ref(&c), None).unwrap_err();
+            let e = change(MODULE, "X", std::slice::from_ref(&c)).unwrap_err();
             assert!(e.contains(why), "{c}: {e}");
         }
         let (_t, libs, project) = setup("bad");
@@ -1046,20 +878,14 @@ mod tests {
             (pad "" np_thru_hole circle (at 9 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu" "*.Mask"))
             (pad "P" thru_hole custom (at 5 0) (size 0.6 0.6) (drill 0.3) (layers "*.Cu")))"#;
         let both = json!({"pads": ["9"], "new_hole_mm": 0.3, "new_size_mm": [0.6, 0.6]});
-        let (new, done) = change(text, "X", &[both], None).unwrap();
+        let (new, done) = change(text, "X", &[both]).unwrap();
         let p = pads(&sexpr::parse(&new).unwrap());
         assert_eq!((p[0].size, p[1].size), ((0.6, 0.6), (3.0, 3.0)));
         assert!(done[0].starts_with("1 pads"));
-        let (new, _) = change(
-            text,
-            "X",
-            &[json!({"hole_mm": 3.2, "new_hole_mm": 2.7})],
-            None,
-        )
-        .unwrap();
+        let (new, _) = change(text, "X", &[json!({"hole_mm": 3.2, "new_hole_mm": 2.7})]).unwrap();
         let p = pads(&sexpr::parse(&new).unwrap());
         assert_eq!((p[2].size, p[2].hole), ((2.7, 2.7), Some((2.7, 2.7))));
-        let e = change(text, "X", &[json!({"pads": ["P"], "new_hole_mm": 1})], None).unwrap_err();
+        let e = change(text, "X", &[json!({"pads": ["P"], "new_hole_mm": 1})]).unwrap_err();
         assert!(e.contains("free shape"), "{e}");
     }
 

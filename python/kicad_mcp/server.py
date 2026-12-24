@@ -895,7 +895,6 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
         changes: list[PadChange] | None = None,
         library: str | None = None,
         project: str | None = None,
-        silk_inside_mm: tuple[float, float, float, float] | None = None,
         dry_run: bool = False,
     ) -> dict[str, Any]:
         """Copy a footprint into the project's own library, with other hole or pad sizes if asked,
@@ -903,9 +902,8 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
         footprint that exists is never replaced. source: such as RF_Module:ESP32-C3-WROOM-02.
         name: the copy's name, by default the same. library: by default named after the project;
         made and added to the project's library table if needed. Parts do not use the copy until
-        their footprint is set with edit_schematic. silk_inside_mm: cut silkscreen lines to this box,
-        [x1, y1, x2, y2] in the footprint's own coordinates, such as where a part reaches over the board's edge."""
-        request = {"source": source, "name": name, "library": library, "silk_inside_mm": silk_inside_mm}
+        their footprint is set with edit_schematic."""
+        request = {"source": source, "name": name, "library": library}
         request["changes"] = [c.model_dump(exclude_none=True) for c in changes or []]
         return ask(lambda: schematic(project).copy_footprint(json.dumps(request), dry_run))
 

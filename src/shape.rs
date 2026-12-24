@@ -1,6 +1,6 @@
 //! Copper shapes and the distances between them, in mm.
 
-use crate::board::{circle, place, BBox};
+use crate::board::{circle, place};
 use crate::sexpr::Node;
 
 pub type Point = (f64, f64);
@@ -18,14 +18,6 @@ pub struct Shape {
 }
 
 impl Shape {
-    /// Distance of a dot's edge to a box, below zero where the dot reaches into it.
-    pub fn distance_to_box(&self, b: &BBox) -> f64 {
-        let p = self.points[0];
-        let x = (b.min_x - p.0).max(p.0 - b.max_x).max(0.0);
-        let y = (b.min_y - p.1).max(p.1 - b.max_y).max(0.0);
-        x.hypot(y) - self.grow
-    }
-
     /// Distance to a line segment, below zero where the segment is inside the shape.
     pub fn distance(&self, a: Point, b: Point) -> f64 {
         let p = &self.points;

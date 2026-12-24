@@ -19,6 +19,10 @@ Python only moves data between Claude, KiCad and Rust. Any decision or computati
 * The MCP SDK is v2: use `mcp.server.mcpserver.MCPServer`, not `FastMCP`.
 * KiCad's Plugin and Content Manager has no login (`pcm.cpp`, 10.0 branch) and offers an update when `packages.json` lists a higher version, so releases also go to the Worker in `packaging/downloads`. Never put its `LINK_KEY` in the repo or in workflow logs.
 
+## Versions
+
+Releases are numbered `x.y.z`: major, minor, bug fix. A pull request that adds a feature sets the next minor version (`x.y+1.0`) in `pyproject.toml` and `Cargo.toml` (and `Cargo.lock`). A bug fix changes no version: the Release workflow counts `z` up. A new major version is the user's call.
+
 ## Checks before a PR
 
 `cargo test`, `cargo clippy --all-targets -- -D warnings`, `maturin develop`, `pytest`. For `packaging/downloads`, `node --test packaging/downloads/worker.test.mjs`.

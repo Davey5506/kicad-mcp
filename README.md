@@ -306,8 +306,19 @@ pytest                     # Python layer, no KiCad needed
 Every merge to `main` that changes more than documentation makes a release. The
 Release workflow builds the wheels, packs them into the plugin zip, installs
 that zip the way KiCad does on Windows, macOS and Linux, and attaches everything
-to a GitHub release. The last part of the version is the number of the workflow
-run, such as `v0.1.57`. Pull requests run the same build without releasing.
+to a GitHub release. Pull requests run the same build without releasing.
+
+Versions are `x.y.z`: major version, minor version and bug fix revision.
+
+* **Bug fix:** change nothing. Each merge adds one to `z`.
+* **New feature:** set the next minor version in `pyproject.toml` and
+  `Cargo.toml` in the same pull request, such as `0.2.0`.
+* **Major version:** the same, such as `1.0.0`.
+
+`packaging/release_version.py` prints the version of the checked-out commit. The
+numbering started again at `0.1.0` in December 2026; releases `v0.1.45` to
+`v0.1.53` are older. `version_epoch` in `packaging/kicad/metadata.json` tells
+KiCad so. Never lower it.
 
 The last job sends the plugin to the Cloudflare Worker in `packaging/downloads`,
 which KiCad gets updates from. It keeps the 30 newest versions. The job signs in
@@ -320,9 +331,6 @@ To change the Worker, edit `worker.mjs`, run
 variable `LINK_KEY` in the Worker's settings at Cloudflare; the link is
 `https://kicad.davidkennedy.us/<LINK_KEY>/repository.json`.
 Change `LINK_KEY` to cut off everyone who has the old link.
-
-To move to a new minor version, set it in `pyproject.toml` and `Cargo.toml`, such
-as `0.2.0`, and merge.
 
 ## Layout
 

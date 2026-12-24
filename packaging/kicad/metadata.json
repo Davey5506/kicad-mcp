@@ -14,6 +14,7 @@
   "versions": [
     {
       "version": "filled in by build_plugin.py",
+      "version_epoch": 1,
       "status": "testing",
       "kicad_version": "9.0",
       "platforms": ["windows", "macos", "linux"],

@@ -442,7 +442,7 @@ def test_update_board_does_not_promise_to_add_a_part_without_a_footprint(tmp_pat
     link, server, _, _ = board_server(tmp_path, no_r2, unassigned)
     out = call(server, "update_board_from_schematic")
     assert out["up_to_date"] is False and "missing_on_board" not in kinds(out)
-    assert any("R2" in n and "Assign one" in n for n in out["notes"])
+    assert any("R2" in n and "Assign one" in n for n in out["notes"]) and link.opened == 0
     assert "cursor" not in " ".join(out["notes"])
 
 
@@ -486,7 +486,7 @@ def test_update_board_lists_parts_that_are_only_on_the_board_apart(tmp_path):
     link, server, _, _ = board_server(tmp_path, extra)
     out = call(server, "update_board_from_schematic")
     # KiCad keeps such parts, so a mounting hole must not make the board look out of date for ever.
-    assert out["up_to_date"] is True and out["not_in_schematic"] == ["R9"] and link.opened == 0
+    assert out["up_to_date"] is True and [x["reference"] for x in rows(out["not_in_schematic"])] == ["R9"] and link.opened == 0
     notes = " ".join(out["notes"])
     assert "Delete footprints" in notes and "even_if_same" in notes and "Override locks" in notes
 
@@ -508,6 +508,36 @@ def test_update_board_follows_links_after_renumbering(tmp_path):
     assert "Schematic R5 is R1 on the board" in text
     assert "R1 (10k) is in the schematic but not on the board" in text
     assert "not_linked" not in text and "e-link" not in text
+    assert "nets_joined_on_board" not in text
+
+
+def test_update_board_lists_a_placed_part_whose_symbol_is_excluded(tmp_path):
+    def exclude(text):
+        return symbol(text, "R2", lambda s: s.replace("(on_board yes)", "(on_board no)"))
+
+    link, server, _, _ = board_server(tmp_path, schematic=exclude)
+    out = call(server, "update_board_from_schematic")
+    # R2's value differs too, but KiCad skips excluded symbols, so the update would not change it.
+    assert [x["reference"] for x in rows(out["not_in_schematic"])] == ["R2"]
+    assert out["up_to_date"] is True and link.opened == 0
+
+
+def test_update_board_keeps_long_lists_short(tmp_path):
+    def many(text):
+        copies = []
+        symbol(text, "R1", lambda s: copies.append(s) or s)
+        new = "".join(
+            copies[0].replace("-000000000001\")\n", f"-0000000001{i:02}\")\n", 1)
+            .replace('"R1"', f'"R{i}"').replace('"Resistor_SMD:R_0603_1608Metric"', '""')
+            .replace("(at 100 50 0)", f"(at {150 + 10 * i} 50 0)")
+            for i in range(20, 60)
+        )
+        return text.replace("\t(symbol\n", new + "\t(symbol\n", 1)
+
+    link, server, _, _ = board_server(tmp_path, same_values, many)
+    out = call(server, "update_board_from_schematic", limit=5)
+    assert out["up_to_date"] is False and any("and 25 more" in n for n in out["notes"])
+    assert len(json.dumps(out)) < 2500
 
 
 def test_update_board_warns_about_relinking_renumbered_parts(tmp_path):
@@ -541,7 +571,9 @@ def test_update_board_accepts_the_footprint_of_a_design_variant(tmp_path):
 
     link, server, _, _ = board_server(tmp_path, variant)
     out = call(server, "update_board_from_schematic")
-    assert out["up_to_date"] is True and out["not_in_schematic"] == []
+    assert out["up_to_date"] is True and out["not_in_schematic"]["total"] == 0
+    assert any("more than one footprint" in n for n in out["notes"])
+    assert "R_0805_2012Metric" in json.dumps(call(server, "design_findings"))
 
 
 def test_update_board_holds_when_a_reference_is_used_twice(tmp_path):
@@ -555,7 +587,7 @@ def test_update_board_holds_when_a_reference_is_used_twice(tmp_path):
     link, server, _, _ = board_server(tmp_path, same_values, twice)
     out = call(server, "update_board_from_schematic", even_if_same=True)
     assert out["up_to_date"] is None and out["hold"] and link.opened == 0
-    assert any("R1 is used by more than one symbol" in p for p in out["problems"])
+    assert "R1 is used by more than one symbol" in json.dumps(out["problems"])
 
 
 def test_update_board_names_locked_parts_whose_footprint_changed(tmp_path):
@@ -578,15 +610,15 @@ def test_update_board_does_not_trust_what_it_could_not_read(tmp_path):
     inputs.board_text = None
     (project / "divider.kicad_pcb").write_text(live)
     out = call(server, "update_board_from_schematic", even_if_same=True)
-    assert out["up_to_date"] is None and out["board_source"] == "file" and out["problems"]
-    assert "live board" in out["hold"] and link.opened == 0
+    assert out["up_to_date"] is None and out["board_source"] == "file" and out["problems"]["total"]
+    assert "live board" in out["hold"] and "F8" in out["hold"] and link.opened == 0
     inputs.board_text = live
     for sheet in project.glob("*.kicad_sch"):
         if sheet.name != "divider.kicad_sch":
             sheet.unlink()
     out = call(server, "update_board_from_schematic")
     assert out["up_to_date"] is None and "could not be read" in out["hold"] and link.opened == 0
-    assert out["problems"] and "Do not delete" in " ".join(out["notes"])
+    assert out["problems"]["total"] and "Do not delete" in " ".join(out["notes"])
 
 
 class ActionKiCad:

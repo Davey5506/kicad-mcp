@@ -36,7 +36,7 @@ pub struct Part {
     pub reference: String,
     pub schematic: Option<Component>,
     pub board: Option<Footprint>,
-    /// On the board, belongs to no symbol and is not marked as board only.
+    /// On the board without a symbol that belongs there, and not marked as board only.
     pub extra: bool,
 }
 
@@ -137,7 +137,21 @@ pub fn build(netlist: Option<Netlist>, board: Board) -> Design {
                 used[i] = true;
             }
             let fp = hit.map(|i| board.footprints[i].clone());
+            let excluded = !c.on_board && fp.as_ref().is_some_and(|f| !f.board_only);
             match &fp {
+                // KiCad skips such symbols, so it changes nothing here and sees an unused footprint.
+                Some(f) if !c.on_board => {
+                    if excluded {
+                        findings.push(Finding {
+                            severity: Severity::Warning,
+                            kind: "extra_on_board",
+                            message: format!(
+                                "{} ({}) is on the board, but its symbol is excluded from the board.",
+                                f.reference, f.value
+                            ),
+                        });
+                    }
+                }
                 None if c.on_board && c.footprint.is_empty() => findings.push(Finding {
                     severity: Severity::Error,
                     kind: "cannot_add",
@@ -212,7 +226,7 @@ pub fn build(netlist: Option<Netlist>, board: Board) -> Design {
                     reference: c.reference.clone(),
                     schematic: Some(c.clone()),
                     board: fp,
-                    extra: false,
+                    extra: excluded,
                 },
             );
         }
@@ -235,6 +249,16 @@ pub fn build(netlist: Option<Netlist>, board: Board) -> Design {
                 ),
             });
         }
+        if linked_paths.contains(f.path.as_str()) {
+            findings.push(Finding {
+                severity: Severity::Info,
+                kind: "second_footprint",
+                message: format!(
+                    "{} has a further footprint {} linked to the same symbol. That is right for a design variant, otherwise one is left over.",
+                    f.reference, f.footprint
+                ),
+            });
+        }
         let key = if parts.contains_key(&f.reference) {
             format!("{}#{i}", f.reference)
         } else {
@@ -254,6 +278,8 @@ pub fn build(netlist: Option<Netlist>, board: Board) -> Design {
     // Pad lookup by schematic reference, so renamed parts still line up.
     let mut pad_net: HashMap<(String, String), String> = HashMap::new();
     let mut nets: BTreeMap<String, NetView> = BTreeMap::new();
+    // Per board net, its pads by schematic reference. Leaves out footprints without a symbol.
+    let mut symbol_pads: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
     let view = |name: &str| NetView {
         name: name.to_string(),
         schematic: None,
@@ -266,7 +292,13 @@ pub fn build(netlist: Option<Netlist>, board: Board) -> Design {
     for p in parts.values() {
         if let Some(f) = &p.board {
             for pad in &f.pads {
-                pad_net.insert((p.reference.clone(), pad.number.clone()), pad.net.clone());
+                if p.schematic.is_some() {
+                    pad_net.insert((p.reference.clone(), pad.number.clone()), pad.net.clone());
+                    symbol_pads
+                        .entry(&pad.net)
+                        .or_default()
+                        .push((&p.reference, &pad.number));
+                }
                 if !pad.net.is_empty() {
                     nets.entry(pad.net.clone())
                         .or_insert_with(|| view(&pad.net))
@@ -352,20 +384,13 @@ pub fn build(netlist: Option<Netlist>, board: Board) -> Design {
                 pin_net.insert((n.reference.as_str(), n.pin.as_str()), net.name.as_str());
             }
         }
-        for (board_net, v) in &nets {
-            if v.board_pads.len() < 2 {
+        for board_net in nets.keys() {
+            let Some(pads) = symbol_pads.get(board_net.as_str()) else {
                 continue;
-            }
+            };
             let mut sch: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-            for (r, pad) in &v.board_pads {
-                let Some(part) = parts.get(r) else { continue };
-                if part.schematic.is_none() {
-                    continue;
-                }
-                let name = pin_net
-                    .get(&(r.as_str(), pad.as_str()))
-                    .copied()
-                    .unwrap_or("");
+            for &(r, pad) in pads {
+                let name = pin_net.get(&(r, pad)).copied().unwrap_or("");
                 sch.entry(name).or_default().push(format!("{r}.{pad}"));
             }
             let joined = sch.keys().filter(|k| !k.is_empty()).count();

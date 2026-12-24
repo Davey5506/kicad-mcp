@@ -474,6 +474,16 @@ const UPDATE_FIXES: [&str; 7] = [
     "value_mismatch",
 ];
 
+/// References for a sentence, cut when there are many.
+fn names<S: AsRef<str>>(list: &[S]) -> String {
+    const SHOWN: usize = 15;
+    let shown: Vec<&str> = list.iter().take(SHOWN).map(AsRef::as_ref).collect();
+    match list.len().saturating_sub(SHOWN) {
+        0 => shown.join(", "),
+        more => format!("{} and {more} more", shown.join(", ")),
+    }
+}
+
 /// What the board lacks from the schematic, and what the user should know before updating it.
 /// `up_to_date` is null when not everything could be read. Parts that are only on the board are
 /// listed apart, because KiCad keeps them by default. `hold` is why the dialog should not be opened
@@ -497,8 +507,25 @@ pub fn board_updates(l: &Loaded, saved_in_kicad: bool, limit: usize) -> Option<V
         .collect();
     let (mut unlinked, mut locked, mut extras) = (Vec::new(), Vec::new(), Vec::new());
     let mut renumbered = Vec::new();
+    let (mut cannot_add, mut unassigned) = (Vec::new(), Vec::new());
     for p in d.parts.values() {
+        if let (Some(c), true) = (&p.schematic, !p.extra) {
+            if c.on_board && c.footprint.is_empty() {
+                let list = if p.board.is_some() {
+                    &mut unassigned
+                } else {
+                    &mut cannot_add
+                };
+                list.push(c.reference.as_str());
+            }
+        }
         match (&p.schematic, &p.board) {
+            (_, Some(f)) if p.extra => {
+                extras.push(vec![json!(f.reference), json!(f.value)]);
+                if f.locked {
+                    locked.push(f.reference.as_str());
+                }
+            }
             (Some(c), Some(f)) => {
                 if c.on_board && !linked(c, f) {
                     unlinked.push(c.reference.as_str());
@@ -510,12 +537,6 @@ pub fn board_updates(l: &Loaded, saved_in_kicad: bool, limit: usize) -> Option<V
                     locked.push(c.reference.as_str());
                 }
             }
-            (None, Some(f)) if p.extra => {
-                extras.push(f.reference.as_str());
-                if f.locked {
-                    locked.push(f.reference.as_str());
-                }
-            }
             _ => {}
         }
     }
@@ -523,25 +544,32 @@ pub fn board_updates(l: &Loaded, saved_in_kicad: bool, limit: usize) -> Option<V
         rows.push(vec![
             json!(format!(
                 "Not linked to their symbols, only the reference matches: {}.",
-                unlinked.join(", ")
+                names(&unlinked)
             )),
             json!("not_linked"),
         ]);
     }
 
-    let mut notes: Vec<String> = of("cannot_add")
-        .map(|f| {
-            format!(
-                "{} Assign one in the schematic; the update cannot.",
-                f.message
-            )
-        })
-        .chain(of("no_footprint").map(|f| f.message.clone()))
-        .collect();
+    let mut notes: Vec<String> = Vec::new();
+    if !cannot_add.is_empty() {
+        notes.push(format!(
+            "KiCad cannot add these, because they have no footprint assigned in the schematic: {}. Assign one there first.",
+            names(&cannot_add)
+        ));
+    }
+    if !unassigned.is_empty() {
+        notes.push(format!(
+            "On the board, but without a footprint assigned in the schematic: {}.",
+            names(&unassigned)
+        ));
+    }
+    if has("second_footprint") {
+        notes.push("Some symbols have more than one footprint on the board, see design_findings. KiCad keeps them all.".into());
+    }
     if !unlinked.is_empty() && !renumbered.is_empty() {
         notes.push(format!(
             "Do not tick KiCad's re-link option yet: it pairs every part by reference, and these were renumbered in the schematic: {}. Without it KiCad adds a second copy of the parts that are not linked. To avoid both, the user can first give the renumbered parts their new references on the board, then tick it.",
-            renumbered.join(", ")
+            names(&renumbered)
         ));
     } else if !unlinked.is_empty() {
         notes.push("Tick \"Re-link footprints to schematic symbols based on their reference designators\", or KiCad adds a second copy of the parts that are not linked.".into());
@@ -559,7 +587,7 @@ pub fn board_updates(l: &Loaded, saved_in_kicad: bool, limit: usize) -> Option<V
     if !locked.is_empty() {
         notes.push(format!(
             "Locked on the board, so KiCad will not swap or remove them unless \"Override locks\" is ticked: {}.",
-            locked.join(", ")
+            names(&locked)
         ));
     }
     if has("missing_on_board") {
@@ -570,7 +598,7 @@ pub fn board_updates(l: &Loaded, saved_in_kicad: bool, limit: usize) -> Option<V
     }
 
     let hold = if !live {
-        Some("KiCad did not send the live board, so this was not compared with what is open. Call this again; if it stays, call `status`.")
+        Some("KiCad did not send the live board, so this was not compared with what is open. Call this again. If it stays, ask the user to run Tools > Update PCB from Schematic (F8) themselves.")
     } else if netlist.incomplete {
         Some("Part of the schematic could not be read, see problems. Updating now could change or remove the wrong parts. Fix that first.")
     } else if editor_open && !saved_in_kicad {
@@ -578,11 +606,16 @@ pub fn board_updates(l: &Loaded, saved_in_kicad: bool, limit: usize) -> Option<V
     } else {
         None
     };
-    let problems: Vec<&String> = l.problems.iter().chain(&netlist.issues).collect();
+    let problems = l
+        .problems
+        .iter()
+        .chain(&netlist.issues)
+        .map(|p| vec![json!(p)])
+        .collect();
     // With parts of the schematic missing, a difference may only come from what was not read.
     let up_to_date = if !complete {
         None
-    } else if !rows.is_empty() || has("cannot_add") {
+    } else if !rows.is_empty() || !cannot_add.is_empty() {
         Some(false)
     } else {
         Some(true)
@@ -590,9 +623,9 @@ pub fn board_updates(l: &Loaded, saved_in_kicad: bool, limit: usize) -> Option<V
     Some(json!({
         "up_to_date": up_to_date,
         "changes": table(&["message", "kind"], rows, limit),
-        "not_in_schematic": extras,
+        "not_in_schematic": table(&["reference", "value"], extras, limit),
         "notes": notes,
-        "problems": problems,
+        "problems": table(&["problem"], problems, limit),
         "board_source": l.board_source.as_str(),
         "hold": hold,
     }))

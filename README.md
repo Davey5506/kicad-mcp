@@ -190,13 +190,11 @@ If you switch later, the option you set up last is the one Claude Desktop uses.
 One zip works on Windows, Linux (x86-64) and Apple silicon Macs. There is
 nothing to run in a terminal.
 
-1. Get `kicad-mcp-plugin-<version>.zip` from the
-   [releases](https://github.com/Davey5506/kicad-mcp/releases), or from the
-   artifacts of a
-   [Release workflow](https://github.com/Davey5506/kicad-mcp/actions/workflows/release.yml)
-   run. Do not unzip it.
-2. In KiCad, open **Plugin and Content Manager > Install from File...** and
-   pick the zip.
+1. In KiCad, open **Plugin and Content Manager > Manage...** and add the
+   download link. The link is secret, because KiCad cannot sign in to a private
+   repository: ask the owner for it.
+2. Pick **KiCad MCP** in the list of repositories, then **Install** the plugin
+   and **Apply Pending Changes**.
 3. Open **Preferences > Plugins** and turn on the KiCad API.
 4. Open a board in the PCB editor. KiCad now sets up the plugin's Python
    environment in the background. This needs the internet, because the
@@ -208,8 +206,16 @@ nothing to run in a terminal.
 
 Claude Desktop starts the server itself, from the plugin's environment, so the
 button is only for setup. Press it again after moving to a new KiCad version.
-Quit Claude Desktop before updating the plugin: Windows cannot replace files
-that are in use.
+
+Without the link, download `kicad-mcp-plugin-<version>.zip` from the
+[releases](https://github.com/Davey5506/kicad-mcp/releases), do not unzip it,
+and use **Install from File...** in step 1 and 2 instead.
+
+**Updates:** every merge to `main` shows up as an update in the Plugin and
+Content Manager. Quit Claude Desktop before you apply it, because Windows cannot
+replace files that are in use, then restart KiCad. A plugin that was installed
+from a file can be updated the same way once the link is added. KiCad only
+announces updates by itself after that first one.
 
 The plugin needs Python 3.11 or newer. If the button never appears, check which
 Python KiCad uses in **Preferences > Plugins**, then right-click the action
@@ -303,6 +309,16 @@ that zip the way KiCad does on Windows, macOS and Linux, and attaches everything
 to a GitHub release. The last part of the version is the number of the workflow
 run, such as `v0.1.57`. Pull requests run the same build without releasing.
 
+The last job sends the plugin to the Cloudflare Worker in `packaging/downloads`,
+which KiCad gets updates from. It keeps the 3 newest versions. The job signs in
+with the identity token GitHub gives each run, so there is no password to renew.
+To change the Worker, edit `worker.mjs`, run
+`node --test packaging/downloads/worker.test.mjs` and deploy with
+`npx wrangler deploy` in that folder. The secret part of the link is the
+variable `LINK_KEY` in the Worker's settings at Cloudflare; the link is
+`https://kicad-mcp-downloads.davey5506.workers.dev/<LINK_KEY>/repository.json`.
+Change `LINK_KEY` to cut off everyone who has the old link.
+
 To move to a new minor version, set it in `pyproject.toml` and `Cargo.toml`, such
 as `0.2.0`, and merge.
 
@@ -330,6 +346,6 @@ src/                 Rust core and its PyO3 bindings (lib.rs)
   source.rs          schematic text from files or from KiCad 11 over IPC
   install.rs         Claude Desktop config location and merge
 python/kicad_mcp/    MCP server (server.py), KiCad connection (link.py), autorouter runs (autoroute.py), CLI (__main__.py)
-packaging/           KiCad plugin files, the script that zips them and its check
+packaging/           KiCad plugin files, the script that zips them and its check, the download Worker
 tests/               Python tests (fake KiCad link), Rust drawing tests, fixtures and demo checks
 ```

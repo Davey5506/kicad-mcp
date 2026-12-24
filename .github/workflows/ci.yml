@@ -25,6 +25,8 @@ jobs:
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings
           cargo test
+      - name: Test the download Worker
+        run: node --test packaging/downloads/worker.test.mjs
       - name: Build and test Python package
         shell: bash
         run: |

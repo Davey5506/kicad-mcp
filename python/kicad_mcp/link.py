@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import functools
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -265,6 +267,17 @@ def apply_ops(board: Any, ops: list[dict[str, Any]]) -> dict[str, int]:
     return {k: v for k, v in done.items() if v}
 
 
+def _is_busy(exc: Exception) -> bool:
+    """Whether KiCad got the request but could not answer it now."""
+    from kipy.proto.common import ApiStatusCode
+
+    return (
+        isinstance(exc, KiCadBusy)
+        or getattr(exc, "code", None) in (ApiStatusCode.AS_BUSY, ApiStatusCode.AS_NOT_READY)
+        or ("receiving reply" in str(exc) and "Timed out" in str(exc))
+    )
+
+
 def _alone(method: Any) -> Any:
     """One use of the connection at a time: tools run on several threads, and a second
     request on the connection would cancel the one that waits for its answer."""
@@ -306,17 +319,14 @@ class KiCadLink:
         """The boards open in KiCad. Every use of the connection starts here: a KiCad that
         was restarted refuses the old connection, so this makes a new one and asks again.
         It only reads, so asking twice is safe."""
-        from kipy.proto.common import ApiStatusCode
         from kipy.proto.common.types import DocumentType
 
         reused = self._kicad is not None
         try:
             return list(self._connect().get_open_documents(DocumentType.DOCTYPE_PCB))
         except Exception as exc:
-            if getattr(exc, "code", None) == ApiStatusCode.AS_BUSY:
-                raise KiCadBusy from exc
             self._kicad = None  # a late answer must not reach the next request
-            if "receiving reply" in str(exc) and "Timed out" in str(exc):
+            if _is_busy(exc):
                 raise KiCadBusy from exc
             if not reused:
                 raise
@@ -324,18 +334,30 @@ class KiCadLink:
 
     def session(self) -> tuple[str, ...]:
         """Differs once KiCad was restarted or another board was opened."""
-        if not self._in_use.acquire(timeout=self._timeout_ms / 1000):
-            raise KiCadBusy  # a long step such as a zone refill has the connection
-        try:
+        with self._soon():
             boards = self._boards()
             # KiCad makes a new token each time it starts.
             token = self._connect()._client._kicad_token
             return (token, *(p for b in boards[:1] for p in (b.project.path, b.board_filename)))
+
+    @contextmanager
+    def _soon(self) -> Iterator[None]:
+        """The connection, unless a long step such as a zone refill has it."""
+        if not self._in_use.acquire(timeout=self._timeout_ms / 1000):
+            raise KiCadBusy
+        try:
+            yield
         finally:
             self._in_use.release()
 
-    @_alone
     def collect(self) -> Facts:
+        try:
+            with self._soon():
+                return self._collect()
+        except KiCadBusy as exc:
+            return Facts(error=str(exc))
+
+    def _collect(self) -> Facts:
         from kipy.proto.common.types import DocumentType
 
         try:
@@ -350,6 +372,8 @@ class KiCadLink:
                 schematics = []
         except Exception as exc:  # kipy raises its own ConnectionError and ApiError
             self._kicad = None  # reconnect next time
+            if _is_busy(exc):
+                raise KiCadBusy from exc
             return Facts(error=str(exc) or type(exc).__name__)
 
         project = boards[0].project if boards else None

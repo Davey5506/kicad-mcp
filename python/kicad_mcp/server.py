@@ -32,7 +32,7 @@ the schematic and board disagree. Use `get_component`, `get_net`,
 `list_components`, `list_nets` and `design_findings` for detail. Call
 `design_snapshot` with refresh=true after the user changes the design in KiCad.
 If anything fails, call `status` to see whether KiCad is reachable. Tell the user
-about a `notice` in the snapshot: an outdated connector is running.
+about any `notice` in a result.
 
 Lists come as `columns` and `rows`. `every_row` holds what all shown rows share,
 and a column that would be empty is left out. `total` above `shown` means there
@@ -171,6 +171,7 @@ class DesignCache:
         self._design: Any = None
         self._session: tuple[str, ...] = ()
         self.last_error: str | None = None
+        self.unsure = False  # KiCad was too busy to say whether the design is current
 
     def load(self) -> Any:
         return self.fresh()[0]
@@ -183,6 +184,7 @@ class DesignCache:
             inputs = self._ask(self._link.design_inputs)
             self._design = _core.read_design(**inputs.as_kwargs())
             self._session = session
+            self.unsure = False
             self.last_error = None
             return self._design, session
 
@@ -207,9 +209,12 @@ class DesignCache:
 
     def _current(self) -> bool:
         try:
-            return self._link.session() == self._session
+            same = self._link.session() == self._session
+            self.unsure = False
+            return same
         except KiCadBusy:
-            return True  # it still runs, so the last design is the best there is
+            self.unsure = True  # `shown` says so
+            return True
         except Exception as exc:
             self.last_error = f"Could not reach KiCad: {exc or type(exc).__name__}"
             raise ToolError(self.last_error + ". Call `status` for help.") from exc
@@ -244,6 +249,15 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
         """Report whether KiCad is reachable, what is open and what this version supports."""
         return _core.build_status(**link.collect().as_kwargs(), **versions())
 
+    def shown(text: str, notice: str | None = None) -> dict[str, Any]:
+        """What a read tool returns, with a notice when there is something to know about it."""
+        busy = (
+            "KiCad is busy, for example with an open dialog. This was read earlier and may be "
+            "old, or from another board if the user opened one since."
+        )
+        notices = [n for n in (notice, busy if cache.unsure else None) if n]
+        return {**({"notice": " ".join(notices)} if notices else {}), **json.loads(text)}
+
     @server.tool(title="Design snapshot", annotations=READ_ONLY)
     def design_snapshot(refresh: bool = False) -> dict[str, Any]:
         """Summarize the schematic and the live board: size, layers, parts, nets and the
@@ -251,9 +265,7 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
 
         refresh: read KiCad again instead of using the copy taken earlier.
         """
-        out = json.loads(cache.get(refresh).summary())
-        notice = _core.outdated(**versions())
-        return {"notice": notice, **out} if notice else out
+        return shown(cache.get(refresh).summary(), _core.outdated(**versions()))
 
     @server.tool(title="Component details", annotations=READ_ONLY)
     def get_component(reference: str, filter: str = "", limit: int = 200) -> dict[str, Any]:
@@ -266,7 +278,7 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
         found = cache.get().component(reference, filter, max(1, limit))
         if found is None:
             raise ToolError(f"No part {reference}. Use list_components to see what exists.")
-        return json.loads(found)
+        return shown(found)
 
     @server.tool(title="Net details", annotations=READ_ONLY)
     def get_net(name: str, filter: str = "", area: Area | None = None, limit: int = 100) -> dict[str, Any]:
@@ -278,14 +290,14 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
         found = cache.get().net(name, filter, area, max(1, limit))
         if found is None:
             raise ToolError(f"No net named {name!r}. Use list_nets to search.")
-        return json.loads(found)
+        return shown(found)
 
     @server.tool(title="List components", annotations=READ_ONLY)
     def list_components(filter: str = "", area: Area | None = None, limit: int = 100) -> dict[str, Any]:
         """List parts with value, footprint and board position; a part without a position is not on
         the board. filter: text to match in the reference, value or footprint.
         limit: most rows to return."""
-        return json.loads(cache.get().list_components(filter, area, max(1, limit)))
+        return shown(cache.get().list_components(filter, area, max(1, limit)))
 
     @server.tool(title="List nets", annotations=READ_ONLY)
     def list_nets(
@@ -294,7 +306,7 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
         """List nets with their pin count and copper. filter: text to match in the name.
         area: nets with a pad there. unrouted: only nets with several pads and no copper at all;
         for partly routed nets use run_drc with show=["unconnected"]. limit: most rows to return."""
-        return json.loads(cache.get().list_nets(filter, area, unrouted, max(1, limit)))
+        return shown(cache.get().list_nets(filter, area, unrouted, max(1, limit)))
 
     @server.tool(title="Design findings", annotations=READ_ONLY)
     def design_findings(
@@ -303,7 +315,7 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
         """List the places where the schematic and board disagree, and other notes, with a count
         by kind. severity: only this level. filter: text to match, such as a reference or a kind.
         limit: most rows to return."""
-        return json.loads(cache.get().findings(severity, filter, max(1, limit)))
+        return shown(cache.get().findings(severity, filter, max(1, limit)))
 
     def edit(request: dict[str, Any], dry_run: bool) -> dict[str, Any]:
         # Plan against a fresh copy: the user may have changed the board.
@@ -455,7 +467,7 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
         last filled; a net split into many pieces needs vias or a smaller clearance. If the count
         looks wrong right after an edit, refill_zones once more: KiCad sometimes keeps loose islands.
         net: only zones on this net. limit: most rows to return."""
-        return json.loads(cache.get().list_zones(net, area, max(1, limit)))
+        return shown(cache.get().list_zones(net, area, max(1, limit)))
 
     @server.tool(title="Design rules", annotations=READ_ONLY)
     def get_design_rules(
@@ -473,7 +485,7 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
                 live = json.dumps(link.net_classes(nets))
             except Exception:
                 live = None  # the core says that KiCad did not answer
-        return json.loads(cache.get().design_rules(nets or [], live, filter, max(1, limit)))
+        return shown(cache.get().design_rules(nets or [], live, filter, max(1, limit)))
 
     @server.tool(title="Set board outline", annotations=DELETE)
     async def set_board_outline(

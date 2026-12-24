@@ -179,10 +179,14 @@ def test_a_restarted_kicad_is_read_again():
 
     # A dialog in KiCad does not stop the read tools.
     good, link.session = link.session, busy
-    call(server, "get_component", reference="R1")
+    for tool in ("list_nets", "list_components", "design_findings", "design_snapshot", "list_zones"):
+        assert "may be old" in call(server, tool).structured_content["notice"]
+    for tool, args in (("get_component", {"reference": "R1"}), ("get_net", {"name": "GND"})):
+        assert "may be old" in call(server, tool, **args).structured_content["notice"]
     with pytest.raises(ToolError, match="busy"):
         call(server, "design_snapshot", refresh=True)
     link.session = good
+    assert "notice" not in call(server, "list_nets").structured_content
     assert link.calls == 2
 
     def closed():

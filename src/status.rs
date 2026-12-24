@@ -61,9 +61,17 @@ pub fn build(facts: Facts) -> Status {
              call this again."
                 .to_string()
         } else {
-            "KiCad is probably not running. Open KiCad, open a board in the PCB editor and turn \
-             on the API in Preferences > Plugins."
-                .to_string()
+            // KiCad itself sent any other error, so it does run.
+            let closed = err.contains("Failed to connect") || err.contains("Failed to send");
+            let cause = if closed {
+                "KiCad is probably not running. "
+            } else {
+                ""
+            };
+            format!(
+                "{cause}Open KiCad, open a board in the PCB editor and turn on the API in \
+                 Preferences > Plugins."
+            )
         });
         return Status {
             connected: false,
@@ -154,6 +162,7 @@ mod tests {
                 .clone()
         };
         assert!(advice("Failed to connect to KiCad: Timed out").contains("not running"));
+        assert!(!advice("KiCad returned error: no handler").contains("not running"));
         assert!(advice("KiCad is busy, for example with an open dialog").contains("close any"));
     }
 

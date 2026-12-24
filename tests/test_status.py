@@ -136,6 +136,7 @@ def test_link_does_not_ask_a_busy_kicad_twice(monkeypatch):
     try:
         with pytest.raises(KiCadBusy):
             link.session()
+        assert "is busy" in link.collect().error
     finally:
         done.set()
         thread.join()

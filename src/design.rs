@@ -67,6 +67,21 @@ fn footprint_name(id: &str) -> &str {
     id.rsplit_once(':').map_or(id, |(_, name)| name)
 }
 
+/// True when KiCad sees another footprint on the board than the schematic asks for. Like KiCad,
+/// a schematic name without a library matches that footprint from any library.
+pub fn footprint_differs(c: &Component, f: &Footprint) -> bool {
+    if c.footprint.contains(':') {
+        f.footprint != c.footprint
+    } else {
+        !c.footprint.is_empty() && footprint_name(&f.footprint) != c.footprint
+    }
+}
+
+/// True when the footprint is linked to one of the symbol's units, which is how KiCad pairs them.
+pub fn linked(c: &Component, f: &Footprint) -> bool {
+    f.path == c.board_path || c.other_paths.contains(&f.path)
+}
+
 pub fn natural(reference: &str) -> (String, u64, String) {
     let k = crate::netlist::natural_key(reference, "");
     (k.0, k.1, k.2)
@@ -90,6 +105,7 @@ pub fn build(netlist: Option<Netlist>, board: Board) -> Design {
         for c in &nl.components {
             let hit = by_path
                 .get(c.board_path.as_str())
+                .or_else(|| c.other_paths.iter().find_map(|p| by_path.get(p.as_str())))
                 .or_else(|| by_ref.get(c.reference.as_str()))
                 .copied()
                 .filter(|&i| !used[i]);
@@ -98,6 +114,14 @@ pub fn build(netlist: Option<Netlist>, board: Board) -> Design {
             }
             let fp = hit.map(|i| board.footprints[i].clone());
             match &fp {
+                None if c.on_board && c.footprint.is_empty() => findings.push(Finding {
+                    severity: Severity::Error,
+                    kind: "no_footprint",
+                    message: format!(
+                        "{} ({}) is not on the board and has no footprint assigned in the schematic, so KiCad cannot add it.",
+                        c.reference, c.value
+                    ),
+                }),
                 None if c.on_board => findings.push(Finding {
                     severity: Severity::Error,
                     kind: "missing_on_board",
@@ -127,7 +151,7 @@ pub fn build(netlist: Option<Netlist>, board: Board) -> Design {
                             ),
                         });
                     }
-                    if !c.footprint.is_empty() && f.footprint != c.footprint {
+                    if footprint_differs(c, f) {
                         // Same footprint from a library with another nickname
                         // (common after a project is moved) is only a note.
                         let same_name =
@@ -148,7 +172,7 @@ pub fn build(netlist: Option<Netlist>, board: Board) -> Design {
                 }
                 None => {}
             }
-            if c.footprint.is_empty() && c.on_board {
+            if c.footprint.is_empty() && c.on_board && fp.is_some() {
                 findings.push(Finding {
                     severity: Severity::Warning,
                     kind: "no_footprint",

@@ -158,7 +158,9 @@ version, before you change anything: saving first would overwrite the edit.
 
 Limits: new sub-sheets and buses cannot be drawn yet, though parts can be added
 to sub-sheets that exist. To bring a change to the board, Claude opens
-KiCad's **Update PCB from Schematic** dialog and you click **Update PCB**.
+KiCad's **Update PCB from Schematic** dialog and you click **Update PCB**. If the
+Schematic Editor is open, save or revert there first, because KiCad updates from
+the editor's copy.
 
 ## Install
 

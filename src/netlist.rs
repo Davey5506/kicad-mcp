@@ -14,6 +14,8 @@ pub struct Component {
     pub lib_id: String,
     /// The footprint path this symbol has on the board, such as `/sheet-uuid/symbol-uuid`.
     pub board_path: String,
+    /// The same path for each further unit. KiCad accepts a footprint linked to any of them.
+    pub other_paths: Vec<String>,
     /// Human readable sheet path, such as `/` or `/power/`.
     pub sheet: String,
     pub fields: Vec<(String, String)>,
@@ -47,6 +49,8 @@ pub struct Netlist {
     pub components: Vec<Component>,
     pub nets: Vec<Net>,
     pub issues: Vec<String>,
+    /// A sheet or symbol could not be read, so parts and nets may be missing here.
+    pub incomplete: bool,
 }
 
 /// One placement of a sheet file in the hierarchy.
@@ -65,6 +69,7 @@ pub struct Project {
     instances: Vec<SheetInstance>,
     root_file: String,
     issues: Vec<String>,
+    incomplete: bool,
 }
 
 impl Project {
@@ -103,6 +108,7 @@ pub fn load_with(root: &Path, source: &dyn crate::source::SheetSource) -> Result
     let mut files = HashMap::new();
     files.insert(root_name.clone(), read(&root_name)?);
     let mut issues = Vec::new();
+    let mut incomplete = false;
     let root_uuid = files[&root_name].uuid.clone();
     let mut instances = vec![SheetInstance {
         path: format!("/{root_uuid}"),
@@ -129,6 +135,7 @@ pub fn load_with(root: &Path, source: &dyn crate::source::SheetSource) -> Result
                         files.insert(s.file.clone(), f);
                     }
                     Err(e) => {
+                        incomplete = true;
                         issues.push(e);
                         continue;
                     }
@@ -150,6 +157,7 @@ pub fn load_with(root: &Path, source: &dyn crate::source::SheetSource) -> Result
         instances,
         root_file: root_name,
         issues,
+        incomplete,
     })
 }
 
@@ -282,6 +290,7 @@ struct PinNode {
 pub fn build(project: &Project) -> Netlist {
     let mut dsu = Dsu::new();
     let mut issues = project.issues.clone();
+    let mut incomplete = project.incomplete;
     let mut pins: Vec<PinNode> = Vec::new();
     let mut drivers: Vec<(usize, Driver)> = Vec::new();
     let mut labels_of: Vec<(usize, String)> = Vec::new();
@@ -464,6 +473,7 @@ pub fn build(project: &Project) -> Netlist {
         }
         for sym in &file.symbols {
             let Some(lib) = file.lib_symbols.get(sym.cache_key()) else {
+                incomplete = true;
                 issues.push(format!(
                     "Symbol {} uses {} which is missing from the sheet's library cache.",
                     sym.reference, sym.lib_id
@@ -536,12 +546,14 @@ pub fn build(project: &Project) -> Netlist {
                 );
                 components
                     .entry(reference.clone())
+                    .and_modify(|c| c.other_paths.push(board_path.clone()))
                     .or_insert_with(|| Component {
                         reference: reference.clone(),
                         value: sym.value.clone(),
                         footprint: sym.footprint.clone(),
                         lib_id: sym.lib_id.clone(),
                         board_path,
+                        other_paths: Vec::new(),
                         sheet: inst.name.clone(),
                         fields: sym.fields.clone(),
                         in_bom: sym.in_bom,
@@ -720,6 +732,7 @@ pub fn build(project: &Project) -> Netlist {
         components: components.into_values().collect(),
         nets,
         issues,
+        incomplete,
     }
 }
 

@@ -297,20 +297,28 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
 
     @server.tool(title="Update board from schematic", annotations=EDIT)
     async def update_board_from_schematic(
-        open_dialog: bool = True, even_if_same: bool = False, limit: int = 50
+        open_dialog: bool = True,
+        saved_in_kicad: bool = False,
+        even_if_same: bool = False,
+        limit: int = 50,
     ) -> dict[str, Any]:
         """List what the live board lacks from the schematic (parts, footprints, values, nets) and
         open KiCad's Update PCB from Schematic dialog. KiCad cannot run the update without the
         user, who checks the list there and clicks Update PCB, then Close. Until it is closed,
         tools cannot reach KiCad. Afterwards call this with open_dialog=false to confirm.
         Other fields, such as the datasheet or do-not-populate, are not compared.
-        even_if_same: open the dialog although no difference was found."""
+        Tell the user the notes before they click. `hold` says why the dialog was not opened.
+        saved_in_kicad: set only after the user has saved or reverted the schematic in an open
+        Schematic Editor. even_if_same: open the dialog although no difference was found."""
         design = await asyncio.to_thread(cache.load)
-        found = design.board_updates(max(1, limit))
+        found = design.board_updates(saved_in_kicad, max(1, limit))
         if found is None:
             raise ToolError("No schematic was read, so there is nothing to update from. See design_snapshot.")
         result = {**json.loads(found), "dialog_opened": False}
-        if not open_dialog or (result["up_to_date"] and not even_if_same):
+        if not open_dialog:
+            del result["hold"]  # only matters for opening the dialog
+            return result
+        if result["hold"] or not (result["changes"]["total"] or even_if_same):
             return result
         try:
             await asyncio.to_thread(link.open_board_update)

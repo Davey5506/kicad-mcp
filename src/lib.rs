@@ -140,9 +140,9 @@ impl PyDesign {
         views::list_nets(&self.loaded.design, &select, unrouted).to_string()
     }
 
-    #[pyo3(signature = (limit = 50))]
-    fn board_updates(&self, limit: usize) -> Option<String> {
-        views::board_updates(&self.loaded, limit).map(|v| v.to_string())
+    #[pyo3(signature = (saved_in_kicad = false, limit = 50))]
+    fn board_updates(&self, saved_in_kicad: bool, limit: usize) -> Option<String> {
+        views::board_updates(&self.loaded, saved_in_kicad, limit).map(|v| v.to_string())
     }
 
     #[pyo3(signature = (net = None, area = None, limit = 50))]

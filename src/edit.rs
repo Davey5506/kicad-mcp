@@ -165,9 +165,9 @@ impl Placement<'_> {
         let flipped = self.bottom != (self.fp.side() == "bottom");
         let mut fp = self.fp.clone();
         if flipped {
-            // Flipping mirrors the footprint left to right.
+            // KiCad turns a part over top to bottom.
             if let Some(c) = fp.courtyard.as_mut() {
-                (c.min_x, c.max_x) = (-c.max_x, -c.min_x);
+                (c.min_y, c.max_y) = (-c.max_y, -c.min_y);
             }
         }
         fp.courtyard_at(self.at, self.rotation)

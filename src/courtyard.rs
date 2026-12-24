@@ -70,13 +70,13 @@ pub fn read(footprint: &Node) -> Vec<Ring> {
         let all: Vec<Point> = lines.iter().flatten().copied().collect();
         match join(lines) {
             Some(rings) => closed.extend(rings),
-            // An open outline says no more than how far the part reaches.
+            // An open outline says no more than how far the part reaches in all.
             None => {
                 let mut b = None;
-                for p in all {
+                for p in all.iter().chain(closed.iter().flatten()) {
                     BBox::add(&mut b, p.0, p.1);
                 }
-                closed.extend(b.map(|b| {
+                closed = Vec::from_iter(b.map(|b| {
                     let (l, t, r, b) = (b.min_x, b.min_y, b.max_x, b.max_y);
                     vec![(l, t), (r, t), (r, b), (l, b)]
                 }));
@@ -87,9 +87,10 @@ pub fn read(footprint: &Node) -> Vec<Ring> {
     out
 }
 
-/// The outlines of a part at a position, mirrored left to right first if it is flipped.
+/// The outlines of a part at a position, turned over top to bottom first if it is flipped, as
+/// KiCad keeps it.
 pub fn placed(rings: &[Ring], at: Point, rotation: f64, flipped: bool) -> Vec<Ring> {
-    let turn = |p: &Point| place(at, rotation, (if flipped { -p.0 } else { p.0 }, p.1));
+    let turn = |p: &Point| place(at, rotation, (p.0, if flipped { -p.1 } else { p.1 }));
     rings
         .iter()
         .map(|r| Ring {
@@ -101,15 +102,9 @@ pub fn placed(rings: &[Ring], at: Point, rotation: f64, flipped: bool) -> Vec<Ri
 
 type Side = (Point, Point);
 
-fn sides(rings: &[Ring], front: bool) -> Vec<Side> {
-    rings
-        .iter()
-        .filter(|r| r.front == front)
-        .flat_map(|r| {
-            let next = r.points.iter().cycle().skip(1);
-            r.points.iter().copied().zip(next.copied())
-        })
-        .collect()
+fn sides(ring: &Ring) -> Vec<Side> {
+    let next = ring.points.iter().cycle().skip(1);
+    ring.points.iter().copied().zip(next.copied()).collect()
 }
 
 /// Where a side is at a height within its span.
@@ -133,36 +128,74 @@ fn crossing(p: Side, q: Side) -> Option<f64> {
     (on(t) && on(u)).then_some(p.0 .1 + t * d.1)
 }
 
-/// The spans inside an outline at a height.
-fn spans(sides: &[Side], y: f64) -> Vec<(f64, f64)> {
-    let across = sides.iter().filter(|s| (s.0 .1 > y) != (s.1 .1 > y));
+/// Where a height crosses the sides of an outline, left to right.
+fn cuts(ring: &[Side], y: f64) -> Vec<f64> {
+    let across = ring.iter().filter(|s| (s.0 .1 > y) != (s.1 .1 > y));
     let mut x: Vec<f64> = across.map(|s| x_at(*s, y)).collect();
     x.sort_by(f64::total_cmp);
-    x.as_chunks().0.iter().map(|[l, r]| (*l, *r)).collect()
+    x
+}
+
+fn within(ring: &[Side], p: Point) -> bool {
+    cuts(ring, p.1).iter().filter(|x| **x < p.0).count() % 2 == 1
+}
+
+fn area(ring: &[Side]) -> f64 {
+    let twice: f64 = ring.iter().map(|(a, b)| a.0 * b.1 - b.0 * a.1).sum();
+    twice.abs() / 2.0
+}
+
+/// One side of a part: its outlines, and in how many others each one lies.
+struct Region(Vec<(Vec<Side>, usize)>);
+
+impl Region {
+    fn new(rings: &[Ring], front: bool) -> Region {
+        let all = rings.iter().filter(|r| r.front == front);
+        let rings: Vec<Vec<Side>> = all.map(sides).collect();
+        let around = |r: &Vec<Side>| {
+            let holds =
+                |o: &&Vec<Side>| area(o) > area(r) + 1e-6 && r.iter().all(|side| within(o, side.0));
+            rings.iter().filter(holds).count()
+        };
+        let depth: Vec<usize> = rings.iter().map(around).collect();
+        Region(rings.into_iter().zip(depth).collect())
+    }
+
+    /// The innermost outline around a point decides: the first is solid, one in it a hole.
+    fn holds(&self, p: Point) -> bool {
+        let around = self.0.iter().filter(|r| within(&r.0, p));
+        around.map(|r| r.1).max().is_some_and(|d| d % 2 == 0)
+    }
 }
 
 /// The area two parts share, in mm², on the side of the board where it is larger.
 pub fn shared(a: &[Ring], b: &[Ring]) -> f64 {
     let on = |front: bool| {
-        let (a, b) = (sides(a, front), sides(b, front));
-        if a.is_empty() || b.is_empty() {
+        let (a, b) = (Region::new(a, front), Region::new(b, front));
+        if a.0.is_empty() || b.0.is_empty() {
             return 0.0;
         }
+        let rings: Vec<&Vec<Side>> = a.0.iter().chain(&b.0).map(|r| &r.0).collect();
+        let all: Vec<Side> = rings.iter().flat_map(|r| r.iter().copied()).collect();
         // Between these heights every side is straight and none cross, so the width at the
         // middle of a slice gives its exact area.
-        let mut heights: Vec<f64> = a.iter().chain(&b).map(|s| s.0 .1).collect();
-        for p in &a {
-            heights.extend(b.iter().filter_map(|q| crossing(*p, *q)));
+        let mut heights: Vec<f64> = all.iter().map(|s| s.0 .1).collect();
+        for (i, p) in all.iter().enumerate() {
+            heights.extend(all[..i].iter().filter_map(|q| crossing(*p, *q)));
         }
         heights.sort_by(f64::total_cmp);
         let slice = |h: &[f64]| {
-            let middle = (h[0] + h[1]) / 2.0;
-            let (a, b) = (spans(&a, middle), spans(&b, middle));
-            let both = |p: &(f64, f64), q: &(f64, f64)| (p.1.min(q.1) - p.0.max(q.0)).max(0.0);
-            let width: f64 = a
-                .iter()
-                .flat_map(|p| b.iter().map(move |q| both(p, q)))
-                .sum();
+            if h[1] - h[0] < 1e-9 {
+                return 0.0;
+            }
+            let y = (h[0] + h[1]) / 2.0;
+            let mut x: Vec<f64> = rings.iter().flat_map(|r| cuts(r, y)).collect();
+            x.sort_by(f64::total_cmp);
+            let both = |x: &&[f64]| {
+                let p = ((x[0] + x[1]) / 2.0, y);
+                a.holds(p) && b.holds(p)
+            };
+            let width: f64 = x.windows(2).filter(both).map(|x| x[1] - x[0]).sum();
             width * (h[1] - h[0])
         };
         heights.windows(2).map(slice).sum()
@@ -226,10 +259,11 @@ mod tests {
         // Flipped, it is on the other side of the board.
         let under = placed(&small, (0.0, 0.0), 0.0, true);
         assert_eq!(shared(&t, &under), 0.0);
-        assert!(near(
-            shared(&placed(&t, (0.0, 0.0), 0.0, true), &under),
-            4.0
-        ));
+        let over = placed(&t, (0.0, 0.0), 0.0, true);
+        assert!(near(shared(&over, &under), 4.0));
+        // KiCad turns a part over top to bottom, so the wide end is now below.
+        let beside = |y: f64| shared(&over, &placed(&small, (8.0, y), 0.0, true));
+        assert_eq!((beside(-7.0), beside(7.0) > 3.9), (0.0, true));
     }
 
     #[test]
@@ -254,5 +288,14 @@ mod tests {
         // An outline that does not close counts as its box.
         let open = rings(&lines(&T[..7], "F.CrtYd").replacen("(end 10 -10)", "(end 9 -10)", 1));
         assert_eq!(open[0].points.len(), 4);
+        // Also when another outline is closed, which the box must not cut.
+        let rect = r#"(fp_rect (start -5 -5) (end 5 5) (width 0.05) (layer "F.CrtYd"))"#;
+        let stray = r#"(fp_line (start -4 -4) (end 4 -4) (width 0.05) (layer "F.CrtYd"))"#;
+        assert!(near(shared(&rings(&format!("{rect}{stray}")), &small), 4.0));
+        // Outlines that repeat or partly cover each other are no holes.
+        let cross = r#"(fp_rect (start -2 -9) (end 2 9) (width 0.05) (layer "F.CrtYd"))"#;
+        for more in [rect, cross] {
+            assert!(near(shared(&rings(&format!("{rect}{more}")), &small), 4.0));
+        }
     }
 }

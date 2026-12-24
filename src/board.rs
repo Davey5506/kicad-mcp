@@ -16,6 +16,8 @@ pub struct Pad {
     /// Position on the board, in mm.
     pub at: (f64, f64),
     pub size: (f64, f64),
+    /// Rounding of the corners, in mm. Half the shorter side for a circle or oval.
+    pub radius: f64,
     /// Orientation on the board in degrees, footprint rotation included.
     pub angle: f64,
     pub layers: Vec<String>,
@@ -48,6 +50,7 @@ pub struct Track {
     /// A point along the curve, for an arc.
     pub mid: Option<(f64, f64)>,
     pub width: f64,
+    pub locked: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +60,7 @@ pub struct Via {
     pub at: (f64, f64),
     pub size: f64,
     pub drill: f64,
+    pub locked: bool,
 }
 
 /// Turns a footprint-local point into a board point. KiCad's Y axis points
@@ -315,13 +319,23 @@ fn footprint(node: &Node, table: &HashMap<String, String>) -> Footprint {
             .children("pad")
             .map(|p| {
                 let local = p.at().map(|(x, y, _)| (x, y)).unwrap_or_default();
+                let size = xy(p.child("size")).unwrap_or_default();
+                let ratio = match p.arg(2) {
+                    Some("circle" | "oval") => 0.5,
+                    Some("roundrect") => p
+                        .value("roundrect_rratio")
+                        .and_then(|r| r.parse().ok())
+                        .unwrap_or(0.0),
+                    _ => 0.0,
+                };
                 Pad {
                     number: p.arg(0).unwrap_or("").to_string(),
                     net: net_name(p, table),
                     pin_type: p.value("pintype").unwrap_or("").to_string(),
                     local,
                     at: place((x, y), rotation, local),
-                    size: xy(p.child("size")).unwrap_or_default(),
+                    size,
+                    radius: ratio * size.0.min(size.1),
                     angle: p.at().map(|(_, _, a)| a).unwrap_or(0.0),
                     layers: p
                         .child("layers")
@@ -480,6 +494,7 @@ pub fn parse_board(text: &str) -> Result<Board, sexpr::ParseError> {
                             .value("width")
                             .and_then(|w| w.parse().ok())
                             .unwrap_or(0.0),
+                        locked: item.flag("locked"),
                     });
                 }
                 let c = b.copper.entry(net).or_default();
@@ -507,6 +522,7 @@ pub fn parse_board(text: &str) -> Result<Board, sexpr::ParseError> {
                         .value("drill")
                         .and_then(|w| w.parse().ok())
                         .unwrap_or(0.0),
+                    locked: item.flag("locked"),
                 });
                 b.copper
                     .entry(net_name(item, &table))

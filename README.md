@@ -44,8 +44,9 @@ what they draw. They have not been tried on Windows or with KiCad 9.
 | `move_footprints` | Move, rotate or flip parts, by absolute position or by an offset. |
 | `arrange_footprints` | Lay parts out in a grid, row or column. |
 | `add_tracks` | Route a net as straight segments through given points. |
+| `add_routes` | Route several paths of any nets, with vias, as one step. |
 | `add_via` | Add a through via on a net. |
-| `delete_routing` | Remove a net's tracks (one layer or all) and its vias. |
+| `delete_routing` | Remove tracks and vias by net, layer, area or points on them. |
 | `set_locked` | Lock or unlock parts. |
 | `get_design_rules` | The project's minimums, net classes, custom rules and the class each net gets. |
 | `set_board_outline` | Draw or replace the board outline, with optional rounded corners, and warn about what no longer fits. |

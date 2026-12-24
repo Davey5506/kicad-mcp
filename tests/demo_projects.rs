@@ -156,32 +156,43 @@ fn demo_existing_tracks_plan_without_shorts() {
     let (mut total, mut flagged) = (0usize, 0usize);
     for (_, pcb) in &found {
         let b = board::parse_board(&std::fs::read_to_string(pcb).unwrap()).unwrap();
-        let mut here = 0;
-        for t in b.tracks.iter().filter(|t| !t.net.is_empty()) {
-            let req = serde_json::json!({
-                "kind": "tracks", "net": t.net, "layer": t.layer, "width_mm": t.width,
-                "points": [[t.start.0, t.start.1], [t.end.0, t.end.1]],
-            });
-            let p = edit::plan(&b, &req);
-            total += 1;
-            if p.errors.iter().any(|e| e.contains("short")) {
-                here += 1;
-                if here <= 3 {
-                    println!("  {}: {:?}", pcb.display(), p.errors);
+        // The planner draws straight tracks only, so arcs cannot be replayed.
+        let straight = |t: &&board::Track| !t.net.is_empty() && t.mid.is_none();
+        let tracks: Vec<_> = b.tracks.iter().filter(straight).collect();
+        let replay = |part: &[&board::Track]| {
+            let mut wrong = Vec::new();
+            for t in part {
+                let req = serde_json::json!({
+                    "kind": "tracks", "net": t.net, "layer": t.layer, "width_mm": t.width,
+                    "points": [[t.start.0, t.start.1], [t.end.0, t.end.1]],
+                });
+                let p = edit::plan(&b, &req);
+                if p.errors.iter().any(|e| e.contains("short")) {
+                    wrong.push(p.errors);
                 }
             }
-        }
-        flagged += here;
+            wrong
+        };
+        let wrong: Vec<_> = std::thread::scope(|s| {
+            let size = tracks.len().div_ceil(6).max(1);
+            let parts: Vec<_> = tracks.chunks(size).map(|c| s.spawn(|| replay(c))).collect();
+            parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
+        });
+        total += tracks.len();
+        flagged += wrong.len();
         println!(
             "{}: {} of {} tracks flagged",
             pcb.display(),
-            here,
-            b.tracks.len()
+            wrong.len(),
+            tracks.len()
         );
+        for w in wrong.iter().take(3) {
+            println!("  {w:?}");
+        }
     }
     println!("total: {flagged} of {total} flagged");
     assert!(
-        flagged * 200 <= total,
+        flagged * 5000 <= total,
         "too many false shorts: {flagged} of {total}"
     );
 }

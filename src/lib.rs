@@ -28,6 +28,7 @@ pub mod source;
 pub mod status;
 pub mod symlib;
 pub mod table;
+pub mod tracks;
 pub mod views;
 pub mod zone;
 

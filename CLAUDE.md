@@ -52,6 +52,7 @@ It must report no errors. Do not commit the demo files.
 
 * A pad's `(at x y angle)` is relative to the footprint, but its angle is absolute (footprint rotation included).
 * Pad position on the board = footprint + (x cos θ + y sin θ, -x sin θ + y cos θ), with Y down. The demo check confirms this on thousands of track ends.
+* Zones: `zone.rs` is the only zone reader; the autorouter compares boards with it too. Edit a zone by changing the item KiCad returns, so settings the tools do not know survive. KiCad 10.0.9 accepts zone changes over IPC, and deleting an added zone leaves the board text as it was. Once in about five live edits the first refill left loose islands (15 pieces instead of 2); the next refill was right. Cause unknown.
 * Edits go through one commit (`begin_commit` / `push_commit`, `drop_commit` on error) so one Ctrl+Z undoes them.
 
 ## Autorouter

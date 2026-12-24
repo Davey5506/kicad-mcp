@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use crate::board::{BBox, Board, Footprint};
 use crate::design::natural;
 use crate::table::num;
+use crate::zone;
 
 const NM_PER_MM: f64 = 1_000_000.0;
 /// How close two points must be to count as touching, in mm.
@@ -17,7 +18,7 @@ const OVERLAP_MM2: f64 = 0.01;
 /// How many operations a preview spells out.
 const PREVIEW_LIMIT: usize = 60;
 
-fn nm(mm: f64) -> i64 {
+pub(crate) fn nm(mm: f64) -> i64 {
     (mm * NM_PER_MM).round() as i64
 }
 
@@ -44,6 +45,13 @@ impl Plan {
     /// The operations as short lines in mm, for the user to look over.
     fn preview(&self) -> Vec<String> {
         let mm = |v: &Value| num(v.as_f64().unwrap_or_default() / NM_PER_MM);
+        let layers = |op: &Value| {
+            let names = op["layers"].as_array().into_iter().flatten();
+            names
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         let line = |op: &Value| {
             let name = s(op, "reference").unwrap_or("?");
             match s(op, "op") {
@@ -80,6 +88,13 @@ impl Plan {
                     "delete {} items",
                     op["uuids"].as_array().map_or(0, Vec::len)
                 ),
+                Some("zone") => format!(
+                    "{} zone on {}, {} corners",
+                    s(op, "net").unwrap_or("?"),
+                    layers(op),
+                    op["points"].as_array().map_or(0, Vec::len)
+                ),
+                Some("edit_zone") => format!("change {name}"),
                 other => other.unwrap_or("?").to_string(),
             }
         };
@@ -91,11 +106,11 @@ impl Plan {
     }
 }
 
-fn f(v: &Value, key: &str) -> Option<f64> {
+pub(crate) fn f(v: &Value, key: &str) -> Option<f64> {
     v.get(key).and_then(Value::as_f64)
 }
 
-fn s<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+pub(crate) fn s<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
 }
 
@@ -568,6 +583,9 @@ pub fn plan(board: &Board, request: &Value) -> Plan {
         Some("via") => plan_via(board, request),
         Some("delete_routing") => plan_delete_routing(board, request),
         Some("lock") => plan_lock(board, request),
+        Some("add_zone") => zone::plan_add(board, request),
+        Some("edit_zone") => zone::plan_edit(board, request),
+        Some("delete_zone") => zone::plan_delete(board, request),
         other => Plan {
             errors: vec![format!("Unknown edit kind {other:?}.")],
             ..Default::default()

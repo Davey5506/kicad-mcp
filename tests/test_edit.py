@@ -9,7 +9,7 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 from kicad_mcp import server as server_module
-from kicad_mcp.link import apply_ops
+from kicad_mcp.link import _zone, apply_ops
 from kicad_mcp.server import create_server
 from test_design import FixtureLink
 
@@ -153,6 +153,67 @@ def test_apply_ops_uses_kipy_types():
 def test_apply_ops_stops_when_a_part_is_gone():
     with pytest.raises(RuntimeError, match="no longer has R5"):
         apply_ops(FakeBoard({}), [{"op": "lock", "uuid": "x", "reference": "R5", "locked": True}])
+
+
+def test_edit_zone_changes_only_the_given_settings():
+    from kipy.board_types import Zone
+    from kipy.proto.board.board_types_pb2 import BoardLayer, ZoneConnectionStyle
+
+    zone = _zone({
+        "op": "zone", "net": "GND", "layers": ["F.Cu"], "points": [[0, 0], [9, 0], [9, 9]], "priority": 2,
+        "clearance_nm": 500_000, "min_thickness_nm": 250_000, "thermal_gap_nm": 500_000, "thermal_width_nm": 500_000,
+        "connection": "ZCS_THERMAL", "keepout": None, "name": "pour",
+    })  # fmt: skip
+    zone.proto.id.value = "z1"
+    before = Zone(zone.proto)
+    board = FakeBoard({"z1": zone})
+    op = {"op": "edit_zone", "uuid": "z1", "reference": "the GND zone", "layers": ["F.Cu", "B.Cu"], "clearance_nm": 200_000}
+    assert apply_ops(board, [op]) == {"zones": 1}
+    assert board.calls == [("get", ["z1"]), ("update", 1)]
+    assert list(zone.layers) == [BoardLayer.BL_F_Cu, BoardLayer.BL_B_Cu] and zone.clearance == 200_000
+    # Undo the two changes: nothing else may differ.
+    zone.layers, zone.clearance = before.layers, before.clearance
+    assert zone.proto == before.proto
+    assert zone.proto.copper_settings.connection.zone_connection == ZoneConnectionStyle.ZCS_THERMAL
+    with pytest.raises(RuntimeError, match="no longer has the GND zone"):
+        apply_ops(FakeBoard({}), [op])
+
+
+def test_zone_tools_edit_and_refill():
+    link = EditLink()
+    link.refills = 0
+
+    def refill():
+        link.refills += 1
+
+    link.refill_zones = refill
+    server = create_server(link, preload=False)
+    out = call(server, "add_zone", net="GND", layers=["F.Cu"], points=[[110, 95], [120, 95], [120, 110]], dry_run=True)
+    assert out["applied"] is False and link.applied == [] and link.refills == 0
+    out = call(server, "add_zone", net="GND", layers=["F.Cu"], points=[[110, 95], [120, 95], [120, 110]])
+    (op,), _ = link.applied[-1]
+    assert (op["op"], op["layers"], op["clearance_nm"], op["connection"]) == ("zone", ["F.Cu"], 200_000, "ZCS_THERMAL")
+    assert out["applied"] is True and link.refills == 1
+
+    zone = call(server, "list_zones", net="GND")
+    assert zone["total"] == 1
+    zone_id = zone["every_row"]["id"] if "id" in zone.get("every_row", {}) else zone["rows"][0][zone["columns"].index("id")]
+    call(server, "edit_zone", zone=zone_id, clearance_mm=0.3)
+    (op,), _ = link.applied[-1]
+    assert {k for k in op} == {"op", "uuid", "reference", "clearance_nm"} and op["uuid"] == zone_id
+    call(server, "delete_zone", zone=zone_id)
+    assert link.applied[-1][0] == [{"op": "delete", "uuids": [zone_id]}]
+    with pytest.raises(ToolError, match="no zone"):
+        call(server, "delete_zone", zone="nope")
+
+    def busy():
+        raise RuntimeError("busy")
+
+    # GND copper on B.Cu already covers the area.
+    assert "already has a zone" in call(server, "add_zone", net="GND", layers=["B.Cu"], dry_run=True)["warnings"][0]
+    link.refill_zones = busy
+    out = call(server, "edit_zone", zone=zone_id, layers=["F.Cu"])
+    assert out["applied"] is True and "could not refill the zones: busy" in out["warnings"][-1]
 
 
 class FlipClient:

@@ -68,14 +68,16 @@ fn meets(board: &Board, net: &str, p: Point, layer: &str) -> bool {
 /// already, so no via is needed, or an error.
 fn hole_at(board: &Board, net: &str, p: Point, drill: f64) -> Option<Result<String, String>> {
     for fp in &board.footprints {
-        for pad in fp.pads.iter().filter(|pad| pad.hole > 0.0) {
-            let d = point_distance(p, pad.at, pad.at);
-            if d >= (pad.hole + drill) / 2.0 {
+        for pad in &fp.pads {
+            let Some(d) = pad.hole.as_ref().map(|h| h.distance(p, p)) else {
+                continue;
+            };
+            if d >= drill / 2.0 {
                 continue;
             }
             let name = format!("pad {}.{}", fp.reference, pad.number);
             let through = pad.net == net && board.copper_layers.iter().all(|l| pad.on_layer(l));
-            return Some(if through && d <= pad.hole / 2.0 {
+            return Some(if through && d <= 0.0 {
                 Ok(name)
             } else {
                 Err(format!(
@@ -131,7 +133,11 @@ fn clashes(board: &Board, piece: &Piece, errors: &mut Vec<String>, warnings: &mu
                 continue;
             }
             let name = format!("pad {}.{} on net {}", fp.reference, pad.number, pad.net);
-            if !pad.rough {
+            if pad
+                .core
+                .as_ref()
+                .is_none_or(|c| c.distance(piece.a, piece.b) < half)
+            {
                 errors.push(format!(
                     "{what} touches {name}, which would short it to {net}."
                 ));
@@ -142,6 +148,10 @@ fn clashes(board: &Board, piece: &Piece, errors: &mut Vec<String>, warnings: &mu
     }
     for t in &board.tracks {
         if !short(net, &t.net) || !piece.on(&t.layer) {
+            continue;
+        }
+        let near = half + t.width / 2.0 - TOUCH_MM;
+        if t.mid.is_none() && between(piece.a, piece.b, t.start, t.end) >= near {
             continue;
         }
         let d = lines(t)
@@ -189,6 +199,7 @@ fn capped(mut messages: Vec<String>) -> Vec<String> {
 /// with a via of its own has no layer: a via often ends in a zone.
 fn read(
     board: &Board,
+    names: &HashSet<String>,
     route: &Value,
     number: usize,
     name: &str,
@@ -200,7 +211,7 @@ fn read(
     let diameter = f(route, "via_diameter_mm").unwrap_or(0.6);
     let drill = f(route, "via_drill_mm").unwrap_or(0.3);
     let mut layer = s(route, "layer").unwrap_or("F.Cu").to_string();
-    if !board.net_names().iter().any(|n| n == net) {
+    if !names.contains(net) {
         errors.push(format!(
             "{name}There is no net {net:?} on the board. Use list_nets to find its name."
         ));
@@ -282,12 +293,13 @@ pub fn plan_routes(board: &Board, request: &Value) -> Plan {
         return plan;
     }
     let (mut pieces, mut ends, mut errors, mut warnings) = (vec![], vec![], vec![], vec![]);
+    let names: HashSet<String> = board.net_names().into_iter().collect();
     for (i, route) in routes.iter().enumerate() {
         let name = match routes.len() {
             1 => String::new(),
             _ => format!("Route {} ({}): ", i + 1, s(route, "net").unwrap_or("?")),
         };
-        let found = read(board, route, i, &name, &mut pieces, &mut errors);
+        let found = read(board, &names, route, i, &name, &mut pieces, &mut errors);
         ends.extend(found.into_iter().map(|e| (i, e.0, e.1)));
     }
 
@@ -389,13 +401,6 @@ pub fn plan_routes(board: &Board, request: &Value) -> Plan {
         let hit = |p: &Piece| short(&p.net, &z.net) && z.layers.iter().any(|l| p.on(l));
         z.keepout.is_none() && !z.fills.is_empty() && pieces.iter().any(hit)
     });
-    if filled && errors.is_empty() {
-        warnings.push(
-            "The new copper may lie in a filled zone of another net. Call refill_zones when the \
-             routing is done, before run_drc or export_fabrication."
-                .into(),
-        );
-    }
     let vias = pieces.iter().filter(|p| p.layer.is_none()).count();
     let nets: HashSet<&str> = pieces.iter().map(|p| p.net.as_str()).collect();
     let on = match nets.len() {
@@ -406,6 +411,13 @@ pub fn plan_routes(board: &Board, request: &Value) -> Plan {
     plan.summary = format!("Add {} on {on}", count(pieces.len() - vias, vias));
     plan.errors = capped(errors);
     plan.warnings = capped(warnings);
+    if filled && plan.errors.is_empty() {
+        plan.warnings.push(
+            "The new copper may lie in a filled zone of another net. Call refill_zones when the \
+             routing is done, before run_drc or export_fabrication."
+                .into(),
+        );
+    }
     plan
 }
 
@@ -751,7 +763,8 @@ mod tests {
         // Cut corners are not modelled, so they only warn.
         let cut =
             pad(r#"smd roundrect (at 0 0 90) (size 1 1) (layers "F.Cu") (chamfer_ratio 0.4)"#);
-        let p = with(&cut, "F.Cu", 0.1, (24.0, 5.0), (26.0, 5.0));
+        assert!(hits(&cut, (24.0, 5.0), (26.0, 5.0)));
+        let p = with(&cut, "F.Cu", 0.1, (24.0, 5.0), (25.0, 4.0));
         assert!(
             p.errors.is_empty() && p.warnings[0].contains("may touch"),
             "{p:?}"
@@ -808,6 +821,19 @@ mod tests {
             p.ops.is_empty() && p.warnings[0].contains("pad X1.1"),
             "{p:?}"
         );
+        // Beside a slot there is room for a via, but not at its end.
+        let slot =
+            pad(r#"thru_hole oval (at 0 0 90) (size 3.4 1) (drill oval 3 0.6) (layers "*.Cu")"#);
+        let b = parse_board(&BOARD.replace("(gr_rect", &format!("{slot} (gr_rect"))).unwrap();
+        let via = |x: f64, y: f64| {
+            plan(
+                &b,
+                &json!({"kind": "via", "net": "B", "x_mm": x, "y_mm": y}),
+            )
+        };
+        assert_eq!(via(26.2, 5.0).ops.len(), 1);
+        assert!(via(25.0, 6.4).ops.is_empty() && via(25.0, 6.4).errors.is_empty());
+        assert!(via(25.0, 6.6).errors[0].contains("cut into"));
     }
 
     #[test]
@@ -819,6 +845,17 @@ mod tests {
             p.warnings.iter().any(|w| w.contains("refill_zones"))
         };
         assert!(warned("B.Cu") && !warned("F.Cu"));
+        // Shown even after many other warnings.
+        let many: Vec<_> = (0..20)
+            .map(|i| json!([i as f64 / 2.0 + 1.0, -1.0]))
+            .collect();
+        let b = parse_board(&BOARD.replace("(gr_rect", &format!("{zone} (gr_rect"))).unwrap();
+        let r = json!({"kind": "tracks", "net": "C", "layer": "B.Cu", "points": many});
+        assert!(plan(&b, &r)
+            .warnings
+            .last()
+            .unwrap()
+            .contains("refill_zones"));
     }
 
     #[test]

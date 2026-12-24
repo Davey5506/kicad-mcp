@@ -99,6 +99,18 @@ pub fn arc(start: Point, mid: Point, end: Point) -> Vec<Point> {
     out
 }
 
+/// A slot or round hole, or that shape made thinner by `part`.
+pub fn slot(center: Point, angle: f64, size: Point, part: f64) -> Shape {
+    let short = size.0.min(size.1);
+    let (x, y) = ((size.0 - short) / 2.0, (size.1 - short) / 2.0);
+    Shape {
+        points: vec![place(center, angle, (-x, -y)), place(center, angle, (x, y))],
+        closed: false,
+        filled: false,
+        grow: part * short / 2.0,
+    }
+}
+
 /// The copper of a pad whose centre is at `center`, turned by `angle`.
 pub fn of_pad(pad: &Node, center: Point, angle: f64, size: Point) -> Vec<Shape> {
     let kind = pad.arg(2).unwrap_or("rect");

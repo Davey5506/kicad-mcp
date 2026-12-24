@@ -21,10 +21,10 @@ pub struct Pad {
     pub copper: Vec<Shape>,
     /// How far the copper reaches from `at`, in mm.
     pub reach: f64,
-    /// The shape has cut corners or slanted sides that `copper` leaves out.
-    pub rough: bool,
-    /// The hole's longest side, in mm. Zero without a hole.
-    pub hole: f64,
+    /// For cut corners or slanted sides, which `copper` leaves out: the part that is
+    /// copper in any case.
+    pub core: Option<Shape>,
+    pub hole: Option<Shape>,
     /// Orientation on the board in degrees, footprint rotation included.
     pub angle: f64,
     pub layers: Vec<String>,
@@ -358,9 +358,12 @@ fn footprint(node: &Node, table: &HashMap<String, String>) -> Footprint {
                     size,
                     reach: copper.iter().map(far).fold(0.0, f64::max),
                     copper,
-                    rough: p.arg(2) == Some("trapezoid") || p.child("chamfer_ratio").is_some(),
-                    hole: drill.map_or(0.0, |d| {
-                        (0..3).filter_map(|i| d.arg_f64(i)).fold(0.0, f64::max)
+                    core: (p.arg(2) == Some("trapezoid") || p.child("chamfer_ratio").is_some())
+                        .then(|| shape::slot(place(at, angle, offset), angle, size, 0.7)),
+                    hole: drill.and_then(|d| {
+                        let mut sides = (0..3).filter_map(|i| d.arg_f64(i));
+                        let w = sides.next()?;
+                        Some(shape::slot(at, angle, (w, sides.next().unwrap_or(w)), 1.0))
                     }),
                     angle,
                     layers: atoms(p.child("layers")),

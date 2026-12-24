@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 use serde_json::{json, Value};
 
 use crate::board::{BBox, Board, Footprint};
+use crate::courtyard::{self, Ring};
 use crate::design::natural;
 use crate::labels;
 use crate::table::num;
@@ -16,7 +17,7 @@ const NM_PER_MM: f64 = 1_000_000.0;
 /// How close two points must be to count as touching, in mm.
 pub(crate) const TOUCH_MM: f64 = 0.001;
 /// Courtyard overlaps smaller than this, in mm², are ignored.
-const OVERLAP_MM2: f64 = 0.01;
+const OVERLAP_MM2: f64 = 0.001;
 /// How many operations a preview spells out.
 const PREVIEW_LIMIT: usize = 60;
 
@@ -164,12 +165,17 @@ impl Placement<'_> {
         let flipped = self.bottom != (self.fp.side() == "bottom");
         let mut fp = self.fp.clone();
         if flipped {
-            // Flipping mirrors the footprint left to right.
+            // KiCad turns a part over top to bottom.
             if let Some(c) = fp.courtyard.as_mut() {
-                (c.min_x, c.max_x) = (-c.max_x, -c.min_x);
+                (c.min_y, c.max_y) = (-c.max_y, -c.min_y);
             }
         }
         fp.courtyard_at(self.at, self.rotation)
+    }
+
+    fn rings(&self) -> Vec<Ring> {
+        let flipped = self.bottom != (self.fp.side() == "bottom");
+        courtyard::placed(&self.fp.rings, self.at, self.rotation, flipped)
     }
 }
 
@@ -211,7 +217,7 @@ fn finish_moves(board: &Board, moves: Vec<Placement>, plan: &mut Plan) {
         }
         if let Some(mine) = m.courtyard() {
             for other in &all {
-                if other.fp.uuid == m.fp.uuid || other.bottom != m.bottom {
+                if other.fp.uuid == m.fp.uuid {
                     continue;
                 }
                 // Report each pair once when both parts move.
@@ -219,7 +225,10 @@ fn finish_moves(board: &Board, moves: Vec<Placement>, plan: &mut Plan) {
                     continue;
                 }
                 if let Some(theirs) = other.courtyard() {
-                    if mine.overlap(&theirs) > OVERLAP_MM2 {
+                    // The boxes tell quickly that most parts are far apart.
+                    if mine.overlap(&theirs) > OVERLAP_MM2
+                        && courtyard::shared(&m.rings(), &other.rings()) > OVERLAP_MM2
+                    {
                         plan.warnings.push(format!(
                             "{} would overlap the courtyard of {}.",
                             m.fp.reference, other.fp.reference

@@ -8,6 +8,7 @@ pub mod board;
 pub mod bus;
 pub mod checks;
 pub mod compat;
+pub mod courtyard;
 pub mod design;
 pub mod draw;
 pub mod edit;

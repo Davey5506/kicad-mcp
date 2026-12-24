@@ -24,7 +24,7 @@ use crate::symlib::{self, Libraries, Loaded};
 const AUTO_REACH: u32 = 48;
 const WIRE_REACH: u32 = 500;
 /// How far a label or power symbol may sit from its pin.
-const STUB_REACH: u32 = 30;
+const STUB_REACH: u32 = 60;
 
 /// Landscape paper sizes in mm, smallest first.
 const PAPERS: &[(&str, f64, f64)] = &[

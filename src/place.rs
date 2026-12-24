@@ -13,6 +13,22 @@ const SMALL: usize = 4;
 /// Drawings such as op-amps read best the way the library draws them.
 const MIRRORED: i64 = 4;
 
+/// The space wanted between two parts, in grid steps, and the cost of each step missing.
+/// Chosen by drawing 27 circuits and counting overlaps and crossed wires.
+const AIR: i64 = 4;
+const AIR_COST: i64 = 2;
+/// The same between parts with more than two pins, plus a step for each net they share.
+const CHIP_AIR: i64 = 12;
+const CHIP_AIR_COST: i64 = 3;
+const SHARED_AIR: i64 = 8;
+/// A body in front of a connected pin.
+const IN_THE_WAY: i64 = 40;
+/// Two pins of different nets that need the same space.
+const LANES_MEET: i64 = 10;
+/// The space a power symbol takes, along the pin and to each side of it.
+const POWER_LONG: i64 = 5;
+const POWER_WIDE: i64 = 3;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Caption {
     pub at: Pt,
@@ -131,6 +147,13 @@ fn snap(p: Pt, step: i64) -> Pt {
     )
 }
 
+/// Free space between two boxes, along the axis where they are further apart.
+fn gap(a: Rect, b: Rect) -> i64 {
+    let x = (a.l - b.r).max(b.l - a.r);
+    let y = (a.t - b.b).max(b.t - a.b);
+    x.max(y).max(0)
+}
+
 /// Room in front of a pin for its label, power symbol or wire.
 fn lane(at: Pt, out: Dir) -> Rect {
     let far = (at.0 + out.0 * 6 * GRID, at.1 + out.1 * 6 * GRID);
@@ -242,11 +265,49 @@ impl Placer {
             .sum()
     }
 
+    /// Room in front of a pin for what will be drawn there.
+    fn front(&self, net: Option<usize>, at: Pt, out: Dir) -> Rect {
+        let power = net.and_then(|n| self.nets[n].power).is_some();
+        if !power {
+            return lane(at, out);
+        }
+        let (long, wide) = (POWER_LONG * GRID, POWER_WIDE * GRID);
+        let far = (at.0 + out.0 * long, at.1 + out.1 * long);
+        let side = (out.1.abs() * wide, out.0.abs() * wide);
+        let r = Rect::of(at, far);
+        Rect {
+            l: r.l - side.0,
+            r: r.r + side.0,
+            t: r.t - side.1,
+            b: r.b + side.1,
+        }
+    }
+
+    /// The cost of bodies in front of connected pins. A pin of the same net may be there.
+    fn blocked(
+        &self,
+        pins: &[(Option<usize>, Pt, Dir)],
+        bodies: &[Rect],
+        theirs: &[(Option<usize>, Pt, Dir)],
+    ) -> i64 {
+        let mut cost = 0;
+        for (n, at, out) in pins.iter().filter(|x| x.0.is_some()) {
+            let l = self.front(*n, *at, *out);
+            let mate = theirs
+                .iter()
+                .any(|(m, q, _)| m == n && self.signal(*n).is_some() && l.contains(*q));
+            if !mate && bodies.iter().any(|b| b.hits(l)) {
+                cost += IN_THE_WAY;
+            }
+        }
+        cost
+    }
+
     /// None when the pose lands on something.
     fn cost(&self, p: &Pose) -> Option<i64> {
         let room = GRID;
         let near: Vec<&Spot> = {
-            let all = bounds(p.bodies.iter().copied())?.grow(12 * GRID);
+            let all = bounds(p.bodies.iter().copied())?.grow(24 * GRID);
             self.spots
                 .iter()
                 .filter(|s| s.bodies.iter().any(|b| b.hits(all)))
@@ -263,28 +324,37 @@ impl Placer {
         if p.turn.mirror_y && p.pins.len() > 2 {
             cost += MIRRORED;
         }
-        // Keep the lanes in front of connected pins open, except towards a pin of the same net.
         for s in &near {
-            for (n, at, out) in s.pins.iter().filter(|x| x.0.is_some()) {
-                let l = lane(*at, *out);
-                let mate = p
-                    .pins
-                    .iter()
-                    .any(|(m, q, _)| m == n && self.signal(*n).is_some() && l.contains(*q));
-                if !mate && p.bodies.iter().any(|b| b.hits(l)) {
-                    cost += 10;
-                }
-            }
+            // Closeness is fine between small parts, not between chips.
+            let big = p.pins.len().min(s.pins.len()) > 2;
+            // Many shared nets pull hard and need room for many wires or labels.
+            let shared = p
+                .pins
+                .iter()
+                .filter(|(n, ..)| self.signal(*n).is_some() && s.pins.iter().any(|q| q.0 == *n))
+                .count() as i64;
+            let (air, weight) = if big {
+                (CHIP_AIR + shared.min(SHARED_AIR), CHIP_AIR_COST + shared)
+            } else {
+                (AIR, AIR_COST)
+            };
+            let gap = p
+                .bodies
+                .iter()
+                .flat_map(|a| s.bodies.iter().map(|b| gap(*a, *b)))
+                .min()
+                .unwrap_or(i64::MAX);
+            cost += (air - gap / GRID).max(0) * weight;
             for (n, at, out) in p.pins.iter().filter(|x| x.0.is_some()) {
-                let l = lane(*at, *out);
-                let mate = s
-                    .pins
-                    .iter()
-                    .any(|(m, q, _)| m == n && self.signal(*n).is_some() && l.contains(*q));
-                if !mate && s.bodies.iter().any(|b| b.hits(l)) {
-                    cost += 10;
+                let l = self.front(*n, *at, *out);
+                for (m, q, qout) in s.pins.iter().filter(|x| x.0.is_some()) {
+                    if n != m && l.hits(self.front(*m, *q, *qout)) {
+                        cost += LANES_MEET;
+                    }
                 }
             }
+            cost += self.blocked(&s.pins, &p.bodies, &p.pins);
+            cost += self.blocked(&p.pins, &s.bodies, &s.pins);
         }
         for (n, at, out) in &p.pins {
             let Some(n) = self.signal(*n) else { continue };
@@ -518,6 +588,39 @@ mod tests {
         assert_eq!(out[0].0 .0, out[1].0 .0, "same column: {out:?}");
         assert!(out[1].0 .1 > out[0].0 .1, "ground side below: {out:?}");
         assert_eq!((out[0].1.angle, out[1].1.angle), (0, 0));
+    }
+
+    #[test]
+    fn chips_leave_room_between_them() {
+        let pins: String = (0..6)
+            .map(|k| {
+                let (x, a) = if k < 3 { (-7.62, 0) } else { (7.62, 180) };
+                let y = 2.54 * f64::from(k % 3);
+                format!(
+                    r#"(pin passive line (at {x} {y} {a}) (length 2.54) (name "") (number "{k}"))"#
+                )
+            })
+            .collect();
+        let chip = lib_symbol(
+            &parse(&format!(
+                r#"(symbol "U" (symbol "U_0_1" (rectangle (start -5.08 -2.54) (end 5.08 7.62))) (symbol "U_1_1" {pins}))"#
+            ))
+            .unwrap(),
+        );
+        let chip = |r: &str, first: usize| Want {
+            lib: &chip,
+            unit: 1,
+            reference: r.into(),
+            value: "chip".into(),
+            nets: (first..first + 6).map(Some).collect(),
+            at: None,
+            turn: None,
+        };
+        let page = Rect::of((0, 0), (2_970_000, 2_100_000));
+        let mut p = Placer::new(Vec::new(), vec![Net::default(); 9], page);
+        p.arrange(&[chip("U1", 0), chip("U2", 3)]);
+        let gap = gap(p.spots[0].bodies[0], p.spots[1].bodies[0]);
+        assert!(gap >= CHIP_AIR * GRID, "{}", gap / GRID);
     }
 
     #[test]

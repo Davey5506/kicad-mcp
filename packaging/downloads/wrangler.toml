@@ -1,0 +1,12 @@
+name = "kicad-mcp-downloads"
+main = "worker.mjs"
+compatibility_date = "2026-12-01"
+workers_dev = false
+preview_urls = false
+# LINK_KEY, the secret part of the link, is only set in Cloudflare.
+keep_vars = true
+routes = [{ pattern = "kicad.davidkennedy.us", custom_domain = true }]
+
+[[kv_namespaces]]
+binding = "FILES"
+id = "87db4a27bba64ce68f22033a9d0b2273"

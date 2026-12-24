@@ -6,6 +6,9 @@ name: Release
 # release, numbered by the run (v0.1.57), and so does a tag such as v0.2.0.
 # Pull requests build and test them without releasing. Changes to documentation
 # alone do nothing.
+#
+# KiCad cannot sign in to a private repository, so each release also goes to the
+# Cloudflare Worker in packaging/downloads, which offers it to KiCad.
 on:
   workflow_dispatch:
   pull_request:
@@ -146,3 +149,32 @@ jobs:
             dist/*.whl
             dist/*.zip
           generate_release_notes: true
+
+  offer-update:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # proves to the Worker that this is a release run
+    env:
+      DOWNLOADS: https://kicad.davidkennedy.us
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: kicad-mcp-plugin-*
+          merge-multiple: true
+          skip-decompress: true
+          path: plugin
+      - name: Upload the plugin for KiCad's Plugin and Content Manager
+        run: |
+          zip=$(basename plugin/*.zip .zip)
+          release=release-${zip#kicad-mcp-plugin-}.json
+          python3 packaging/build_release.py plugin/*.zip "$release"
+          token=$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=kicad-mcp-downloads" | jq -r .value)
+          # The zip first: KiCad may ask for it as soon as the release is there.
+          for file in plugin/*.zip "$release"; do
+            curl -sS --fail-with-body --retry 3 -H "Authorization: Bearer $token" \
+              -T "$file" "$DOWNLOADS/upload/$(basename "$file")"
+          done

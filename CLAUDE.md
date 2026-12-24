@@ -17,10 +17,11 @@ Python only moves data between Claude, KiCad and Rust. Any decision or computati
 * KiCad 11 adds schematic IPC; treat it as unstable until 11.0 ships.
 * KiCad 9 and 10 list only old-style `pcbnew.ActionPlugin` plugins under Tools > External Plugins, so `packaging/kicad/plugins/__init__.py` adds one that runs the `plugin.json` action. KiCad 11 lists `plugin.json` actions itself.
 * The MCP SDK is v2: use `mcp.server.mcpserver.MCPServer`, not `FastMCP`.
+* KiCad's Plugin and Content Manager has no login (`pcm.cpp`, 10.0 branch) and offers an update when `packages.json` lists a higher version, so releases also go to the Worker in `packaging/downloads`. Never put its `LINK_KEY` in the repo or in workflow logs.
 
 ## Checks before a PR
 
-`cargo test`, `cargo clippy --all-targets -- -D warnings`, `maturin develop`, `pytest`.
+`cargo test`, `cargo clippy --all-targets -- -D warnings`, `maturin develop`, `pytest`. For `packaging/downloads`, `node --test packaging/downloads/worker.test.mjs`.
 
 When you change `schematic.rs`, `netlist.rs`, `bus.rs`, `board.rs` or `edit.rs`, also run the
 demo check: download KiCad's demos (gitlab.com/kicad/code/kicad/-/tree/master/demos)

@@ -21,10 +21,13 @@ use crate::source::{Files, SheetSource, SourceKind};
 use crate::symlib::{self, Libraries, Loaded};
 
 /// Longest wire, in grid steps and turns, drawn when the request leaves the style open.
+/// A wire that would cross several others becomes labels, which read better.
 const AUTO_REACH: u32 = 48;
 const WIRE_REACH: u32 = 500;
 /// How far a label or power symbol may sit from its pin.
 const STUB_REACH: u32 = 60;
+/// The longest such wire, in grid steps.
+const STUB_LONG: i64 = 24;
 
 /// Landscape paper sizes in mm, smallest first.
 const PAPERS: &[(&str, f64, f64)] = &[
@@ -842,6 +845,11 @@ impl<'a> Sheet<'a> {
                 .iter()
                 .filter(|l| boxes.iter().any(|b| b.hits(**l)))
                 .count() as u32;
+            let path = walk.path_to(state);
+            let steps = |w: &[Pt]| ((w[0].0 - w[1].0).abs() + (w[0].1 - w[1].1).abs()) / GRID;
+            if path.windows(2).map(steps).sum::<i64>() > STUB_LONG {
+                continue;
+            }
             let c = c + blocks * 10;
             if best.is_none_or(|b| c < b.0) {
                 best = Some((c, state, i));

@@ -344,11 +344,16 @@ impl Placer {
                 .flat_map(|a| s.bodies.iter().map(|b| gap(*a, *b)))
                 .min()
                 .unwrap_or(i64::MAX);
-            cost += (air - gap / GRID).max(0) * weight;
+            // Wires, labels and notes on the sheet have no pins and need no space around them.
+            if !s.pins.is_empty() {
+                cost += (air - gap / GRID).max(0) * weight;
+            }
             for (n, at, out) in p.pins.iter().filter(|x| x.0.is_some()) {
                 let l = self.front(*n, *at, *out);
                 for (m, q, qout) in s.pins.iter().filter(|x| x.0.is_some()) {
-                    if n != m && l.hits(self.front(*m, *q, *qout)) {
+                    // Each pin gets its own power symbol, also on the same net.
+                    let apart = n != m || self.signal(*n).is_none();
+                    if apart && l.hits(self.front(*m, *q, *qout)) {
                         cost += LANES_MEET;
                     }
                 }
@@ -399,7 +404,7 @@ impl Placer {
     /// The best spot next to the parts this one connects to.
     fn beside(&self, w: &Want) -> Option<Pose> {
         // Look close by first, then wider and coarser.
-        self.around(w, 1..=9, 7, 1)
+        self.around(w, 1..=12, 7, 1)
             .or_else(|| self.around(w, -14..=22, 24, 2))
     }
 

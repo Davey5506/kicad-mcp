@@ -48,12 +48,6 @@ It must report no errors. Do not commit the demo files.
 * KiCad 10's global `sym-lib-table` can hold one row of type `Table` that points to the stock table.
 * KiCad 10 installs on Ubuntu from `ppa:kicad/kicad-10.0-releases`. `kicad-cli sch export netlist` is the best check of the reader and of drawn sheets.
 
-## Connection facts
-
-* One KiCad request at a time: a second one on the connection cancels the first. Public `KiCadLink` methods that use the connection take `_alone`.
-* KiCad makes a new token at each start and refuses older ones. `_boards` reconnects once; an edit is refused if the session changed since it was planned.
-* A missing answer means KiCad is busy (`KiCadBusy`). A failed send or connection means it is closed.
-
 ## Board facts learned from KiCad's files
 
 * A pad's `(at x y angle)` is relative to the footprint, but its angle is absolute (footprint rotation included).
@@ -73,3 +67,9 @@ It must report no errors. Do not commit the demo files.
 
 * The netlist reader takes sheet text through `source::SheetSource`. `Files` reads disk (KiCad 9 and 10); `Live` holds the sheets KiCad 11 sends (`Schematic.for_sheet(sheet).get_as_string()`) and falls back to disk per sheet.
 * Python does not check the KiCad version to decide; it asks for schematic documents, and older KiCad answers with nothing or an error.
+
+## Connection facts
+
+* One KiCad request at a time: a second one on the connection cancels the first. Public `KiCadLink` methods that use the connection take `_alone`.
+* KiCad makes a new token at each start and refuses older ones. `_boards` reconnects once; an edit is refused if the session changed since it was planned.
+* A missing answer means KiCad is busy (`KiCadBusy`). A failed send or connection means it is closed.

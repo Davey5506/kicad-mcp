@@ -464,8 +464,7 @@ pub fn list_nets(d: &Design, select: &Select, unrouted: bool) -> Value {
 }
 
 /// Findings that KiCad's Update PCB from Schematic can put right.
-const UPDATE_FIXES: [&str; 8] = [
-    "extra_on_board",
+const UPDATE_FIXES: [&str; 7] = [
     "footprint_mismatch",
     "missing_on_board",
     "net_mismatch",
@@ -476,8 +475,9 @@ const UPDATE_FIXES: [&str; 8] = [
 ];
 
 /// What the board lacks from the schematic, and what the user should know before updating it.
-/// `up_to_date` is null when not everything could be read. `hold` is why the dialog should not be
-/// opened yet. None when no schematic was read.
+/// `up_to_date` is null when not everything could be read. Parts that are only on the board are
+/// listed apart, because KiCad keeps them by default. `hold` is why the dialog should not be opened
+/// yet. None when no schematic was read.
 pub fn board_updates(l: &Loaded, saved_in_kicad: bool, limit: usize) -> Option<Value> {
     let d = &l.design;
     let netlist = d.netlist.as_ref()?;
@@ -495,18 +495,27 @@ pub fn board_updates(l: &Loaded, saved_in_kicad: bool, limit: usize) -> Option<V
         .filter(|f| UPDATE_FIXES.contains(&f.kind))
         .map(|f| vec![json!(f.message), json!(f.kind)])
         .collect();
-    let (mut unlinked, mut locked) = (Vec::new(), Vec::new());
+    let (mut unlinked, mut locked, mut extras) = (Vec::new(), Vec::new(), Vec::new());
+    let mut renumbered = Vec::new();
     for p in d.parts.values() {
         match (&p.schematic, &p.board) {
             (Some(c), Some(f)) => {
                 if c.on_board && !linked(c, f) {
                     unlinked.push(c.reference.as_str());
                 }
+                if c.reference != f.reference {
+                    renumbered.push(format!("{} (now {})", f.reference, c.reference));
+                }
                 if f.locked && footprint_differs(c, f) {
                     locked.push(c.reference.as_str());
                 }
             }
-            (None, Some(f)) if f.locked && !f.board_only => locked.push(f.reference.as_str()),
+            (None, Some(f)) if p.extra => {
+                extras.push(f.reference.as_str());
+                if f.locked {
+                    locked.push(f.reference.as_str());
+                }
+            }
             _ => {}
         }
     }
@@ -520,22 +529,28 @@ pub fn board_updates(l: &Loaded, saved_in_kicad: bool, limit: usize) -> Option<V
         ]);
     }
 
-    let mut notes: Vec<String> = of("no_footprint")
+    let mut notes: Vec<String> = of("cannot_add")
         .map(|f| {
             format!(
                 "{} Assign one in the schematic; the update cannot.",
                 f.message
             )
         })
+        .chain(of("no_footprint").map(|f| f.message.clone()))
         .collect();
-    if !unlinked.is_empty() {
+    if !unlinked.is_empty() && !renumbered.is_empty() {
+        notes.push(format!(
+            "Do not tick KiCad's re-link option yet: it pairs every part by reference, and these were renumbered in the schematic: {}. Without it KiCad adds a second copy of the parts that are not linked. To avoid both, the user can first give the renumbered parts their new references on the board, then tick it.",
+            renumbered.join(", ")
+        ));
+    } else if !unlinked.is_empty() {
         notes.push("Tick \"Re-link footprints to schematic symbols based on their reference designators\", or KiCad adds a second copy of the parts that are not linked.".into());
     }
-    if has("extra_on_board") {
+    if !extras.is_empty() {
         notes.push(if netlist.incomplete {
             "Part of the schematic could not be read, so parts listed as not in the schematic may be in it. Do not delete them on this list alone.".into()
         } else {
-            "KiCad only removes parts that are not in the schematic if \"Delete footprints with no symbols\" is ticked.".to_string()
+            "KiCad keeps the parts in not_in_schematic, such as mounting holes. If the user wants them removed, open the dialog with even_if_same=true and have them tick \"Delete footprints with no symbols\", which removes all of them.".to_string()
         });
     }
     if has("footprint_mismatch") {
@@ -556,20 +571,26 @@ pub fn board_updates(l: &Loaded, saved_in_kicad: bool, limit: usize) -> Option<V
 
     let hold = if !live {
         Some("KiCad did not send the live board, so this was not compared with what is open. Call this again; if it stays, call `status`.")
+    } else if netlist.incomplete {
+        Some("Part of the schematic could not be read, see problems. Updating now could change or remove the wrong parts. Fix that first.")
     } else if editor_open && !saved_in_kicad {
         Some("KiCad would update from the copy in its open Schematic Editor, which may differ from the saved file. Ask the user to save there or, if edit_schematic changed the file since it was opened, to use File > Revert instead (saving would overwrite that edit). Then call this again with saved_in_kicad=true.")
     } else {
         None
     };
     let problems: Vec<&String> = l.problems.iter().chain(&netlist.issues).collect();
-    let up_to_date = if !rows.is_empty() || has("no_footprint") {
+    // With parts of the schematic missing, a difference may only come from what was not read.
+    let up_to_date = if !complete {
+        None
+    } else if !rows.is_empty() || has("cannot_add") {
         Some(false)
     } else {
-        complete.then_some(true)
+        Some(true)
     };
     Some(json!({
         "up_to_date": up_to_date,
         "changes": table(&["message", "kind"], rows, limit),
+        "not_in_schematic": extras,
         "notes": notes,
         "problems": problems,
         "board_source": l.board_source.as_str(),

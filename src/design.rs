@@ -1,7 +1,7 @@
 //! Merges the schematic and the board into one design model and checks
 //! that they agree.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::board::{Board, Footprint};
 use crate::netlist::{Component, Net, Netlist};
@@ -36,6 +36,8 @@ pub struct Part {
     pub reference: String,
     pub schematic: Option<Component>,
     pub board: Option<Footprint>,
+    /// On the board, belongs to no symbol and is not marked as board only.
+    pub extra: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -79,7 +81,41 @@ pub fn footprint_differs(c: &Component, f: &Footprint) -> bool {
 
 /// True when the footprint is linked to one of the symbol's units, which is how KiCad pairs them.
 pub fn linked(c: &Component, f: &Footprint) -> bool {
-    f.path == c.board_path || c.other_paths.contains(&f.path)
+    c.paths().any(|p| p == f.path)
+}
+
+/// The footprint of each component, by index. Links go first, for every symbol. A reference only
+/// counts for footprints that are linked to no symbol: after renumbering, the footprint that still
+/// shows a symbol's reference can be another symbol's part.
+fn pair(components: &[Component], footprints: &[Footprint]) -> Vec<Option<usize>> {
+    let mut owner: HashMap<&str, usize> = HashMap::new();
+    for (i, c) in components.iter().enumerate() {
+        for p in c.paths() {
+            owner.entry(p).or_insert(i);
+        }
+    }
+    let mut hits: Vec<Option<usize>> = vec![None; components.len()];
+    let mut by_ref: HashMap<&str, usize> = HashMap::new();
+    for (i, f) in footprints.iter().enumerate() {
+        let Some(&o) = owner.get(f.path.as_str()) else {
+            by_ref.entry(f.reference.as_str()).or_insert(i);
+            continue;
+        };
+        // KiCad places a footprint for each design variant, all with one link. Compare the one
+        // the symbol itself asks for.
+        let c = &components[o];
+        if hits[o]
+            .is_none_or(|old| footprint_differs(c, &footprints[old]) && !footprint_differs(c, f))
+        {
+            hits[o] = Some(i);
+        }
+    }
+    for (hit, c) in hits.iter_mut().zip(components) {
+        if hit.is_none() {
+            *hit = by_ref.remove(c.reference.as_str());
+        }
+    }
+    hits
 }
 
 pub fn natural(reference: &str) -> (String, u64, String) {
@@ -91,24 +127,12 @@ pub fn build(netlist: Option<Netlist>, board: Board) -> Design {
     let mut findings = Vec::new();
     let mut parts: BTreeMap<String, Part> = BTreeMap::new();
 
-    // Match footprints to symbols by their link path first, then by reference.
-    let mut by_path: HashMap<&str, usize> = HashMap::new();
-    let mut by_ref: HashMap<&str, usize> = HashMap::new();
-    for (i, f) in board.footprints.iter().enumerate() {
-        if !f.path.is_empty() {
-            by_path.insert(f.path.as_str(), i);
-        }
-        by_ref.insert(f.reference.as_str(), i);
-    }
     let mut used = vec![false; board.footprints.len()];
+    let mut linked_paths: HashSet<&str> = HashSet::new();
     if let Some(nl) = &netlist {
-        for c in &nl.components {
-            let hit = by_path
-                .get(c.board_path.as_str())
-                .or_else(|| c.other_paths.iter().find_map(|p| by_path.get(p.as_str())))
-                .or_else(|| by_ref.get(c.reference.as_str()))
-                .copied()
-                .filter(|&i| !used[i]);
+        linked_paths = nl.components.iter().flat_map(Component::paths).collect();
+        let hits = pair(&nl.components, &board.footprints);
+        for (c, hit) in nl.components.iter().zip(hits) {
             if let Some(i) = hit {
                 used[i] = true;
             }
@@ -116,7 +140,7 @@ pub fn build(netlist: Option<Netlist>, board: Board) -> Design {
             match &fp {
                 None if c.on_board && c.footprint.is_empty() => findings.push(Finding {
                     severity: Severity::Error,
-                    kind: "no_footprint",
+                    kind: "cannot_add",
                     message: format!(
                         "{} ({}) is not on the board and has no footprint assigned in the schematic, so KiCad cannot add it.",
                         c.reference, c.value
@@ -188,6 +212,7 @@ pub fn build(netlist: Option<Netlist>, board: Board) -> Design {
                     reference: c.reference.clone(),
                     schematic: Some(c.clone()),
                     board: fp,
+                    extra: false,
                 },
             );
         }
@@ -196,7 +221,11 @@ pub fn build(netlist: Option<Netlist>, board: Board) -> Design {
         if used[i] {
             continue;
         }
-        if netlist.is_some() && !f.board_only && !f.reference.is_empty() {
+        let extra = netlist.is_some()
+            && !f.board_only
+            && !f.reference.is_empty()
+            && !linked_paths.contains(f.path.as_str());
+        if extra {
             findings.push(Finding {
                 severity: Severity::Warning,
                 kind: "extra_on_board",
@@ -217,6 +246,7 @@ pub fn build(netlist: Option<Netlist>, board: Board) -> Design {
                 reference: f.reference.clone(),
                 schematic: None,
                 board: Some(f.clone()),
+                extra,
             },
         );
     }

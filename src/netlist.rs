@@ -24,6 +24,15 @@ pub struct Component {
     pub dnp: bool,
 }
 
+impl Component {
+    /// Every link that ties a footprint to this part.
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(&self.board_path)
+            .chain(&self.other_paths)
+            .map(String::as_str)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct NetNode {
     pub reference: String,
@@ -301,6 +310,7 @@ pub fn build(project: &Project) -> Netlist {
     // (instance, sheet ref index, pin name) -> set, for sheet pins
     let mut sheet_pins: Vec<(usize, usize, String, usize)> = Vec::new();
     let mut components: BTreeMap<String, Component> = BTreeMap::new();
+    let mut units: HashMap<String, Vec<u32>> = HashMap::new();
     // (instance, name) -> set, for local labels and local bus members
     let mut local_names: HashMap<(usize, String), usize> = HashMap::new();
     // (instance, bus group, member key) -> set
@@ -544,9 +554,21 @@ pub fn build(project: &Project) -> Netlist {
                         .map_or(String::new(), |rest| format!("/{rest}")),
                     sym.uuid
                 );
+                let seen = units.entry(reference.clone()).or_default();
+                if let Some(c) = components.get_mut(&reference) {
+                    // The units of one part can come from library symbols with different names.
+                    if !seen.contains(&unit) {
+                        c.other_paths.push(board_path.clone());
+                    } else {
+                        incomplete = true;
+                        issues.push(format!(
+                            "Reference {reference} is used by more than one symbol, so only the first was read."
+                        ));
+                    }
+                }
+                seen.push(unit);
                 components
                     .entry(reference.clone())
-                    .and_modify(|c| c.other_paths.push(board_path.clone()))
                     .or_insert_with(|| Component {
                         reference: reference.clone(),
                         value: sym.value.clone(),

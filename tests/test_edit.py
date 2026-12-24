@@ -9,7 +9,7 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 from kicad_mcp import server as server_module
-from kicad_mcp.link import _zone, apply_ops
+from kicad_mcp.link import KiCadLink, _zone, apply_ops
 from kicad_mcp.server import create_server
 from test_design import FixtureLink
 
@@ -349,3 +349,71 @@ def test_export_reports_each_output(monkeypatch, tmp_path):
     assert out["passed"] is False
     assert out["results"][0]["passed"] is True
     assert out["results"][1]["log"] == "boom"
+
+
+def test_update_board_lists_changes_and_opens_the_dialog():
+    link = EditLink()
+    opened = []
+    link.open_board_update = lambda: opened.append(1)
+    server = create_server(link, preload=False)
+    out = call(server, "update_board_from_schematic", open_dialog=False)
+    assert out["up_to_date"] is False and out["dialog_opened"] is False and opened == []
+    assert "R2" in json.dumps(out["changes"])
+    reads = link.calls
+    out = call(server, "update_board_from_schematic")
+    assert out["dialog_opened"] is True and opened == [1] and "open_dialog=false" in out["next"]
+    call(server, "list_nets")  # the copy from before the update is not used again
+    assert link.calls == reads + 2
+
+    def broken():
+        raise RuntimeError("no such command")
+
+    link.open_board_update = broken
+    with pytest.raises(ToolError, match="F8"):
+        call(server, "update_board_from_schematic")
+
+
+def test_update_board_does_not_open_the_dialog_when_nothing_differs():
+    link = EditLink()
+    opened = []
+    link.open_board_update = lambda: opened.append(1)
+    inputs = link.design_inputs()
+    assert '"10k"' in inputs.board_text
+    head, tail = inputs.board_text.split('"R2"', 1)  # the one part whose value differs
+    inputs.board_text = head + '"R2"' + tail.replace('"10k"', '"4.7k"', 1)
+    link.design_inputs = lambda: inputs
+    server = create_server(link, preload=False)
+    out = call(server, "update_board_from_schematic")
+    assert out["up_to_date"] is True and out["dialog_opened"] is False and opened == []
+    assert call(server, "update_board_from_schematic", even_if_same=True)["dialog_opened"] is True
+
+
+class ActionKiCad:
+    def __init__(self, answer):
+        self.answer = answer
+
+    def run_action(self, name):
+        assert name == "common.Control.updatePcbFromSchematic"
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        from kipy.proto.common.commands.editor_commands_pb2 import RunActionResponse
+
+        return RunActionResponse(status=self.answer)
+
+
+def test_open_board_update_takes_a_timeout_for_an_open_dialog():
+    from kipy.errors import ConnectionError as NoReply
+    from kipy.proto.common.commands.editor_commands_pb2 import RunActionStatus
+
+    def run(answer):
+        link = KiCadLink()
+        link._kicad = ActionKiCad(answer)
+        link.open_board_update()
+        return link
+
+    assert run(NoReply("Error receiving reply from KiCad: Timed out"))._kicad is None
+    assert run(RunActionStatus.RAS_OK)._kicad is not None
+    with pytest.raises(RuntimeError, match="no such command"):
+        run(RunActionStatus.RAS_INVALID)
+    with pytest.raises(NoReply):
+        run(NoReply("Failed to connect to KiCad: Connection refused"))

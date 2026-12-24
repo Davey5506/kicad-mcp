@@ -157,7 +157,9 @@ jobs:
       contents: read
       id-token: write # proves to the Worker that this is a release run
     env:
-      DOWNLOADS: https://kicad.davidkennedy.us
+      # Not kicad.davidkennedy.us, where KiCad downloads: that domain's bot
+      # protection stops GitHub's machines.
+      DOWNLOADS: https://kicad-mcp-downloads.davey5506.workers.dev
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -175,6 +177,6 @@ jobs:
             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=kicad-mcp-downloads" | jq -r .value)
           # The zip first: KiCad may ask for it as soon as the release is there.
           for file in plugin/*.zip "$release"; do
-            curl -sS --fail-with-body --retry 3 -H "Authorization: Bearer $token" \
+            curl -sS --fail-with-body --retry 3 --retry-all-errors -H "Authorization: Bearer $token" \
               -T "$file" "$DOWNLOADS/upload/$(basename "$file")"
           done

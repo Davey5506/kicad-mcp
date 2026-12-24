@@ -312,6 +312,8 @@ run, such as `v0.1.57`. Pull requests run the same build without releasing.
 The last job sends the plugin to the Cloudflare Worker in `packaging/downloads`,
 which KiCad gets updates from. It keeps the 30 newest versions. The job signs in
 with the identity token GitHub gives each run, so there is no password to renew.
+It uploads to the Worker's `workers.dev` address, because the bot protection of
+`davidkennedy.us` stops GitHub's machines.
 To change the Worker, edit `worker.mjs`, run
 `node --test packaging/downloads/worker.test.mjs` and deploy with
 `npx wrangler deploy` in that folder. The secret part of the link is the

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
+use crate::blocks;
 use crate::netlist::{self, Netlist};
 use crate::place::{captions, Net as PlaceNet, Placer, Spot, Want};
 use crate::route::{Field, Port};
@@ -470,6 +471,10 @@ struct Sheet<'a> {
     /// Pins of moved parts and everything they were connected to.
     keep: Vec<Vec<(String, String)>>,
     warnings: Vec<String>,
+    /// The block each part was placed in by this edit, by reference and unit.
+    blocks: HashMap<(String, u32), usize>,
+    /// Room kept for power flags.
+    flags: Option<Pt>,
 }
 
 fn split_reference(r: &str) -> (&str, Option<u32>) {
@@ -895,6 +900,35 @@ impl<'a> Sheet<'a> {
         });
     }
 
+    fn put_note(&mut self, at: Pt, text: &str) {
+        self.items.push(format!(
+            "(text {} (exclude_from_sim no) {} (effects (font (size 1.27 1.27)) (justify left)) (uuid {}))",
+            quote(text),
+            at_text(at, 0),
+            quote(&uuid())
+        ));
+        self.scene.notes.push(text_rect(at, text, RIGHT, false));
+    }
+
+    fn set_paper(&mut self, paper: &str) {
+        let line = format!("(paper {})", quote(paper));
+        if let Ok(t) = rewrite(&self.text, |_, n| {
+            if n.is("paper") {
+                Do::Replace(line.clone())
+            } else {
+                Do::Keep
+            }
+        }) {
+            self.text = t;
+        }
+    }
+
+    /// The block a pin's part was placed in by this edit.
+    fn block_of(&self, (i, _): PinId) -> Option<usize> {
+        let p = &self.scene.parts[i];
+        self.blocks.get(&(p.reference.clone(), p.unit)).copied()
+    }
+
     fn crowded(&mut self, pin: PinId) {
         let w = format!(
             "There was little room at {}, so its label or symbol may overlap something.",
@@ -1016,7 +1050,18 @@ impl<'a> Sheet<'a> {
             let path = groups.iter().find_map(|&g| {
                 let mine = of(g);
                 let from = self.ports(&wires, &|x| mine.contains(&x));
-                let to = self.ports(&wires, &|x| all.contains(&x) && !mine.contains(&x));
+                // Wires stay inside a block. Labels join blocks.
+                let here: HashSet<Option<usize>> = pins
+                    .iter()
+                    .filter(|&&p| named.pin(p) == g)
+                    .map(|&p| self.block_of(p))
+                    .collect();
+                let near: HashSet<usize> = pins
+                    .iter()
+                    .filter(|&&p| here.contains(&self.block_of(p)))
+                    .map(|&p| wires.pin(p))
+                    .collect();
+                let to = self.ports(&wires, &|x| near.contains(&x) && !mine.contains(&x));
                 field.walk(&from, &to, reach).path()
             });
             match path {
@@ -1160,7 +1205,7 @@ impl<'a> Sheet<'a> {
             })
             .map(|p| p.at.1)
             .max();
-        let mut at = (start.0, row.unwrap_or(start.1));
+        let mut at = self.flags.unwrap_or((start.0, row.unwrap_or(start.1)));
         while !boxes.iter().all(|b| self.is_clear(b.shift(at).grow(GRID))) {
             at.0 += step;
         }
@@ -1715,6 +1760,7 @@ struct Add {
     dnp: bool,
     at: Option<Pt>,
     turn: Option<Turn>,
+    block: Option<String>,
 }
 
 fn fields_of(v: &Value) -> Vec<(String, String)> {
@@ -1790,6 +1836,10 @@ fn read_adds(sheet: &mut Sheet, request: &Value, errors: &mut Vec<String>) -> Ve
                 // A position is for the first unit; the rest find their own.
                 at: at.filter(|_| i == 0),
                 turn,
+                block: st(a, "block")
+                    .map(str::trim)
+                    .filter(|b| !b.is_empty())
+                    .map(String::from),
                 lib: lib.clone(),
             });
         }
@@ -1865,18 +1915,68 @@ fn add_parts(sheet: &mut Sheet, adds: &[Add], connects: &[Connect]) {
         pins: Vec::new(),
     }));
     let empty = existing.is_empty();
-    let nets = connects
+    let nets: Vec<PlaceNet> = connects
         .iter()
         .map(|c| PlaceNet {
             power: match &c.look {
                 Look::Power(_, d) => Some(*d),
                 _ => None,
             },
+            letters: c.net.as_ref().map_or(8, |n| n.chars().count() as i64),
         })
         .collect();
     let mut paper = sheet.file.paper.clone();
-    let mut spots = Placer::new(existing, nets, page(&paper)).arrange(&wants);
-    if empty && adds.iter().all(|a| a.at.is_none()) {
+    let free = adds.iter().all(|a| a.at.is_none());
+    let names: Vec<Option<&str>> = adds.iter().map(|a| a.block.as_deref()).collect();
+    let titled = names.iter().any(Option::is_some);
+    let blocks = (free && (empty || titled))
+        .then(|| blocks::sort(&wants, &names, &nets))
+        .flatten();
+    let mut spots = if let Some(blocks) = blocks {
+        let mut papers = vec![paper.clone()];
+        if empty {
+            let known = PAPERS.iter().position(|p| p.0 == paper);
+            let larger = known.map_or(&[][..], |i| &PAPERS[i + 1..]);
+            papers.extend(larger.iter().map(|p| p.0.to_string()));
+        }
+        // All of the page inside the border, and the title block.
+        let whole = |paper: &String| {
+            let p = page(paper);
+            let b = p.b + to_iu(30.0);
+            let corner = Rect::of((p.r - to_iu(105.0), p.b), (p.r + to_iu(20.0), b));
+            (Rect { b, ..p }, corner)
+        };
+        let pages: Vec<(Rect, Rect)> = papers.iter().map(whole).collect();
+        // Power flags get a row of their own.
+        let supplies = |c: &&Connect| c.flag && matches!(c.look, Look::Power(..));
+        let flags = connects.iter().filter(supplies).count() as i64;
+        let row = (flags > 0).then_some((flags * 10 * GRID, 8 * GRID));
+        let (k, layout) = blocks::lay_out(&blocks, &wants, &nets, &existing, &pages, row, empty);
+        sheet.flags = layout.extra.map(|p| (p.0 + 4 * GRID, p.1 + 4 * GRID));
+        if !layout.fits {
+            sheet
+                .warnings
+                .push("The blocks need more space than the page has.".into());
+        }
+        if papers[k] != paper {
+            paper = papers[k].clone();
+            sheet.set_paper(&paper);
+        }
+        for (at, title) in layout.titles {
+            sheet.put_note(at, &title);
+        }
+        for (n, b) in blocks.iter().enumerate() {
+            for &i in &b.parts {
+                let part = (adds[i].reference.clone(), adds[i].unit);
+                sheet.blocks.insert(part, n);
+            }
+        }
+        layout.spots
+    } else {
+        let all: Vec<&Want> = wants.iter().collect();
+        Placer::new(existing, nets, page(&paper)).arrange(&all)
+    };
+    if empty && free && sheet.blocks.is_empty() {
         // A fresh drawing: pick paper that holds it and centre it there.
         let boxes = |spots: &[(Pt, Turn)]| {
             bounds(wants.iter().zip(spots).map(|(w, (at, turn))| {
@@ -1895,16 +1995,7 @@ fn add_parts(sheet: &mut Sheet, adds: &[Add], connects: &[Connect]) {
                 .unwrap_or(&PAPERS[PAPERS.len() - 1])
                 .0
                 .to_string();
-            let line = format!("(paper {})", quote(&paper));
-            if let Ok(t) = rewrite(&sheet.text, |_, n| {
-                if n.is("paper") {
-                    Do::Replace(line.clone())
-                } else {
-                    Do::Keep
-                }
-            }) {
-                sheet.text = t;
-            }
+            sheet.set_paper(&paper);
         }
         let (c, m) = (page(&paper).center(), b.center());
         let step = 2 * GRID;
@@ -2520,6 +2611,8 @@ pub fn plan(libs: &Libraries, root: &Path, request: &Value) -> Result<Outcome, S
         new_libs: BTreeMap::new(),
         keep: Vec::new(),
         warnings: Vec::new(),
+        blocks: HashMap::new(),
+        flags: None,
     };
     // Wires first. If they cannot be drawn safely, labels always can.
     match draw(make(), request, false) {
@@ -2585,13 +2678,7 @@ fn draw(mut sheet: Sheet, request: &Value, labels_only: bool) -> Result<(String,
         if text.is_empty() {
             return Err(fail("A note has no text.".into()));
         }
-        sheet.items.push(format!(
-            "(text {} (exclude_from_sim no) {} (effects (font (size 1.27 1.27)) (justify left)) (uuid {}))",
-            quote(text),
-            at_text(at, 0),
-            quote(&uuid())
-        ));
-        sheet.scene.notes.push(text_rect(at, text, RIGHT, false));
+        sheet.put_note(at, text);
     }
     sheet.flush().map_err(fail)?;
     // Every named pin has to exist before anything is drawn.

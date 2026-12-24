@@ -3,6 +3,7 @@
 //! All decisions and computation live here. The Python layer only moves data
 //! between Claude, KiCad and this module.
 
+pub mod blocks;
 pub mod board;
 pub mod bus;
 pub mod checks;

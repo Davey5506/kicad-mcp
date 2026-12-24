@@ -119,6 +119,8 @@ pub struct Want<'a> {
 pub struct Net {
     /// Drawn with power symbols, which point this way. Such nets do not pull parts together.
     pub power: Option<Dir>,
+    /// Letters in its name, for the room a label takes.
+    pub letters: i64,
 }
 
 /// A symbol with a position, new or already on the sheet.
@@ -134,6 +136,8 @@ pub struct Placer {
     nets: Vec<Net>,
     /// Page area for new content.
     page: Rect,
+    /// Draws one block, which is moved to its place later.
+    block: bool,
 }
 
 fn manhattan(a: Pt, b: Pt) -> i64 {
@@ -219,7 +223,32 @@ impl Placer {
             spots: existing,
             nets,
             page,
+            block: false,
         }
+    }
+
+    pub fn block(mut self) -> Placer {
+        self.block = true;
+        self
+    }
+
+    /// The area of all parts with their labels and power symbols.
+    pub fn reach(&self) -> Option<Rect> {
+        let fronts = self
+            .spots
+            .iter()
+            .flat_map(|s| &s.pins)
+            .filter_map(|(n, at, out)| {
+                let net = &self.nets[(*n)?];
+                let long = if net.power.is_some() {
+                    0
+                } else {
+                    net.letters + 2
+                };
+                let far = (at.0 + out.0 * long * GRID, at.1 + out.1 * long * GRID);
+                Some(self.front(*n, *at, *out).union(Rect::of(*at, far)))
+            });
+        bounds(self.extent().into_iter().chain(fronts))
     }
 
     fn signal(&self, net: Option<usize>) -> Option<usize> {
@@ -456,6 +485,7 @@ impl Placer {
         let start = match (shelf, self.extent()) {
             // Continue the row of power-only parts.
             (Some(s), _) => (s.l - size.l, s.t - size.t),
+            (None, None) if self.block => return p.moved(snap((-size.l, -size.t), STEP)),
             (None, None) => {
                 let (cx, cy) = self.page.center();
                 return p.moved(snap((cx - size.center().0, cy - size.center().1), STEP));
@@ -478,13 +508,14 @@ impl Placer {
             at.0 += STEP;
             if at.0 + size.r > self.page.r.max(self.page.l + size.width() + 2 * margin) {
                 at.0 = snap((self.page.l - size.l + margin, 0), STEP).0;
-                at.1 += 4 * STEP;
+                // Rows of a block leave room for the power symbols between them.
+                at.1 += if self.block { 8 } else { 4 } * STEP;
             }
         }
     }
 
     /// Places every symbol. The result is in the order of `wants`.
-    pub fn arrange(&mut self, wants: &[Want]) -> Vec<(Pt, Turn)> {
+    pub fn arrange(&mut self, wants: &[&Want]) -> Vec<(Pt, Turn)> {
         let mut out: Vec<Option<(Pt, Turn)>> = vec![None; wants.len()];
         for (i, w) in wants.iter().enumerate() {
             if let Some(at) = w.at {
@@ -498,7 +529,7 @@ impl Placer {
                 out[i] = Some((best.at, best.turn));
             }
         }
-        let signals = |w: &Want| w.nets.iter().filter(|n| self.signal(**n).is_some()).count();
+        let signals = |w: &&Want| w.nets.iter().filter(|n| self.signal(**n).is_some()).count();
         let mut counts: Vec<usize> = wants.iter().map(signals).collect();
         // Parts on power nets only, such as decoupling capacitors, go last in a row.
         for (i, w) in wants.iter().enumerate() {
@@ -527,7 +558,7 @@ impl Placer {
             let Some((links, _, std::cmp::Reverse(i))) = next else {
                 break;
             };
-            let w = &wants[i];
+            let w = wants[i];
             let p = (links > 0)
                 .then(|| self.beside(w))
                 .flatten()
@@ -535,7 +566,7 @@ impl Placer {
             self.take(&p);
             out[i] = Some((p.at, p.turn));
         }
-        let shelf = self.extent().map(|e| Rect {
+        let shelf = self.extent().filter(|_| !self.block).map(|e| Rect {
             t: e.b + 9 * GRID,
             ..e
         });
@@ -583,13 +614,19 @@ mod tests {
     fn a_divider_lines_up_with_power_up_and_ground_down() {
         let r = resistor();
         let nets = vec![
-            Net { power: Some(UP) },
+            Net {
+                power: Some(UP),
+                letters: 0,
+            },
             Net::default(),
-            Net { power: Some(DOWN) },
+            Net {
+                power: Some(DOWN),
+                letters: 0,
+            },
         ];
         let page = Rect::of((0, 0), (2_970_000, 2_100_000));
         let mut p = Placer::new(Vec::new(), nets, page);
-        let out = p.arrange(&[want(&r, [0, 1]), want(&r, [1, 2])]);
+        let out = p.arrange(&[&want(&r, [0, 1]), &want(&r, [1, 2])]);
         assert_eq!(out[0].0 .0, out[1].0 .0, "same column: {out:?}");
         assert!(out[1].0 .1 > out[0].0 .1, "ground side below: {out:?}");
         assert_eq!((out[0].1.angle, out[1].1.angle), (0, 0));
@@ -623,7 +660,7 @@ mod tests {
         };
         let page = Rect::of((0, 0), (2_970_000, 2_100_000));
         let mut p = Placer::new(Vec::new(), vec![Net::default(); 9], page);
-        p.arrange(&[chip("U1", 0), chip("U2", 3)]);
+        p.arrange(&[&chip("U1", 0), &chip("U2", 3)]);
         let gap = gap(p.spots[0].bodies[0], p.spots[1].bodies[0]);
         assert!(gap >= CHIP_AIR * GRID, "{}", gap / GRID);
     }

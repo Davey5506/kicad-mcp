@@ -108,6 +108,33 @@ fn draws_a_circuit_as_asked() {
 }
 
 #[test]
+fn blocks_have_titles_and_are_joined_by_labels() {
+    let b = Bench::new("blocks");
+    b.edit(json!({
+        "add": [
+            {"lib_id": "parts:R", "reference": "R1", "block": "INPUT"},
+            {"lib_id": "parts:R", "reference": "R2", "block": "INPUT"},
+            {"lib_id": "parts:C", "reference": "C1", "block": "OUTPUT"}
+        ],
+        "connect": [
+            {"net": "MID", "pins": ["R1.2", "R2.1", "C1.1"]},
+            {"net": "END", "pins": ["R2.2", "C1.2"]}
+        ]
+    }))
+    .unwrap();
+    let n = b.nets();
+    assert_eq!(n["/MID"], set(&["R1.2", "R2.1", "C1.1"]));
+    assert_eq!(n["/END"], set(&["R2.2", "C1.2"]));
+    let text = std::fs::read_to_string(b.file("t.kicad_sch")).unwrap();
+    assert!(text.contains("(text \"INPUT\"") && text.contains("(text \"OUTPUT\""));
+    // Each net has a label in both blocks.
+    for net in ["MID", "END"] {
+        let label = format!("(label \"{net}\"");
+        assert_eq!(text.matches(&label).count(), 2, "{text}");
+    }
+}
+
+#[test]
 fn refuses_shorts_and_unknown_things_without_writing() {
     let b = Bench::new("short");
     b.supply();

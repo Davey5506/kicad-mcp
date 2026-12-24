@@ -71,7 +71,7 @@ pub fn create(
 }
 
 /// Replaces a file in one step, so a crash never leaves half a file.
-fn write(path: &Path, text: &str) -> Result<(), String> {
+pub(crate) fn write(path: &Path, text: &str) -> Result<(), String> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".mcp-tmp");
     let tmp = path.with_file_name(name);

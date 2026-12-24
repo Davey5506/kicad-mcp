@@ -237,7 +237,7 @@ fn xy(node: Option<&Node>) -> Option<(f64, f64)> {
     Some((n.arg_f64(0)?, n.arg_f64(1)?))
 }
 
-fn courtyard(node: &Node) -> Option<BBox> {
+pub(crate) fn courtyard(node: &Node) -> Option<BBox> {
     let mut out = None;
     for g in node
         .as_list()

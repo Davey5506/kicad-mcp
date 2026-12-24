@@ -78,6 +78,11 @@ impl Rules {
         f(&self.settings["rules"], "min_copper_edge_clearance").unwrap_or(EDGE_CLEARANCE_MM)
     }
 
+    /// One of the board's minimums, by its name in the project file. None when it is not set.
+    pub fn minimum(&self, name: &str) -> Option<f64> {
+        f(&self.settings["rules"], name).filter(|v| *v > 0.0)
+    }
+
     /// Whether custom rules change how close copper may come to the edge.
     pub fn custom_edge(&self) -> bool {
         self.custom

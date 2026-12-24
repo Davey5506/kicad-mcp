@@ -1,0 +1,760 @@
+//! Searches KiCad's footprint libraries, shows a footprint, and copies one
+//! into the project's own library with other holes or pad sizes. Works on the
+//! library files; the board is not touched.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
+use std::ops::Range;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
+
+use serde_json::{json, Value};
+
+use crate::board::courtyard;
+use crate::edit::{f, s};
+use crate::rules::Rules;
+use crate::schfile::write;
+use crate::sexpr::{self, item_spans, quote, Node};
+use crate::symlib::{find, stamp, Entries, Found, Libraries, Library};
+use crate::table::{num, table};
+
+/// The description and tags stand at the top of a footprint file.
+const HEAD_BYTES: u64 = 4096;
+/// Sizes this close are the same, in mm.
+const SAME_MM: f64 = 0.0005;
+/// Characters KiCad or Windows refuse in a footprint's name.
+const BAD_IN_NAME: &str = "%$<>\t\n\r\"\\/:|?*";
+
+type Cached = (Option<SystemTime>, Arc<Entries>);
+
+fn files(lib: &Library) -> Vec<PathBuf> {
+    std::fs::read_dir(&lib.path)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "kicad_mod"))
+        .collect()
+}
+
+fn stem(path: &Path) -> String {
+    path.file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// The text of `(head "text")` near the top of a file.
+fn field(text: &str, head: &str) -> String {
+    let Some(at) = text.find(&format!("({head} ")) else {
+        return String::new();
+    };
+    item_spans(text, at)
+        .ok()
+        .and_then(|items| sexpr::parse(&text[items.get(1)?.clone()]).ok())
+        .and_then(|n| n.as_atom().map(String::from))
+        .unwrap_or_default()
+}
+
+fn found(path: &Path) -> Option<Found> {
+    let mut head = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(HEAD_BYTES)
+        .read_to_end(&mut head)
+        .ok()?;
+    let text = String::from_utf8_lossy(&head);
+    Some(Found {
+        name: stem(path),
+        description: field(&text, "descr"),
+        keywords: field(&text, "tags"),
+        power: false,
+    })
+}
+
+fn entries(lib: &Library) -> Option<Arc<Entries>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Cached>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let now = stamp(&lib.path);
+    if let Some((t, e)) = cache.lock().ok()?.get(&lib.path) {
+        if *t == now {
+            return Some(e.clone());
+        }
+    }
+    let e = Arc::new(Entries(
+        files(lib).iter().filter_map(|p| found(p)).collect(),
+    ));
+    cache
+        .lock()
+        .ok()?
+        .insert(lib.path.clone(), (now, e.clone()));
+    Some(e)
+}
+
+/// Finds footprints whose name, tags, description or library hold every word.
+pub fn search(libs: &Libraries, query: &str, limit: usize) -> Value {
+    let (total, hits) = find(libs, query, limit, entries);
+    let rows = hits
+        .iter()
+        .map(|(lib, f)| vec![json!(format!("{lib}:{}", f.name)), json!(f.description)])
+        .collect();
+    let mut out = table(&["footprint", "description"], rows, limit);
+    out["total"] = json!(total);
+    if libs.list.is_empty() {
+        out["problem"] = json!("No KiCad footprint libraries were found on this computer.");
+    }
+    out
+}
+
+/// The file of `Library:Footprint`.
+pub fn locate(libs: &Libraries, id: &str) -> Result<PathBuf, String> {
+    let (lib_name, name) = id.split_once(':').ok_or_else(|| {
+        format!("{id:?} is not a footprint id. Use Library:Footprint, such as Resistor_SMD:R_0603_1608Metric.")
+    })?;
+    let lib = libs
+        .list
+        .iter()
+        .find(|l| l.name == lib_name)
+        .ok_or_else(|| {
+            if libs.list.is_empty() {
+                "No KiCad footprint libraries were found on this computer.".to_string()
+            } else if libs.missing.iter().any(|m| m == lib_name) {
+                format!("The files of footprint library {lib_name} were not found.")
+            } else {
+                format!(
+                    "There is no footprint library {lib_name}. Use search_footprints to find one."
+                )
+            }
+        })?;
+    let all = files(lib);
+    // Compared by name, not by asking for the file: Windows ignores case there and KiCad does not.
+    if let Some(p) = all.iter().find(|p| stem(p) == name) {
+        return Ok(p.clone());
+    }
+    let low = name.to_lowercase();
+    let mut near: Vec<String> = all
+        .iter()
+        .map(|p| stem(p))
+        .filter(|n| {
+            let n = n.to_lowercase();
+            n.contains(&low) || low.contains(&n)
+        })
+        .collect();
+    near.sort_by_key(|n| (n.len().abs_diff(name.len()), n.clone()));
+    near.truncate(5);
+    Err(format!(
+        "Library {lib_name} has no footprint {name}. {}",
+        if near.is_empty() {
+            "Use search_footprints to find one.".to_string()
+        } else {
+            format!("Close names: {}.", near.join(", "))
+        }
+    ))
+}
+
+fn load(path: &Path) -> Result<(String, Node), String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    let node =
+        sexpr::parse(&text).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    if !node.is("footprint") && !node.is("module") {
+        return Err(format!("{} is not a footprint file.", path.display()));
+    }
+    Ok((text, node))
+}
+
+#[derive(Debug, Clone, Default)]
+struct Pad {
+    name: String,
+    kind: String,
+    shape: String,
+    at: (f64, f64, f64),
+    size: (f64, f64),
+    /// Width and height of the hole; the same for a round one.
+    hole: Option<(f64, f64)>,
+    layers: Vec<String>,
+    /// Copper that differs per layer or is drawn as a free shape.
+    special: bool,
+}
+
+impl Pad {
+    fn read(n: &Node) -> Pad {
+        let pair = |c: Option<&Node>| {
+            c.and_then(|c| Some((c.arg_f64(0)?, c.arg_f64(1)?)))
+                .unwrap_or_default()
+        };
+        let shape = n.arg(2).unwrap_or("").to_string();
+        Pad {
+            name: n.arg(0).unwrap_or("").to_string(),
+            kind: n.arg(1).unwrap_or("").to_string(),
+            special: shape == "custom" || n.child("padstack").is_some(),
+            shape,
+            at: n.at().unwrap_or_default(),
+            size: pair(n.child("size")),
+            hole: n.child("drill").and_then(|d| {
+                if d.arg(0) == Some("oval") {
+                    let w = d.arg_f64(1)?;
+                    Some((w, d.arg_f64(2).unwrap_or(w)))
+                } else {
+                    d.arg_f64(0).map(|v| (v, v))
+                }
+            }),
+            layers: n
+                .child("layers")
+                .map(|l| {
+                    let atoms = l.as_list().iter().skip(1).filter_map(Node::as_atom);
+                    atoms.map(String::from).collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    fn row(&self) -> Vec<Value> {
+        vec![
+            json!(self.name),
+            json!(self.kind),
+            json!(self.shape),
+            num(self.at.0),
+            num(self.at.1),
+            num(self.at.2),
+            num(self.size.0),
+            num(self.size.1),
+            match self.hole {
+                Some((a, b)) if a == b => num(a),
+                Some((a, b)) => json!([num(a), num(b)]),
+                None => Value::Null,
+            },
+            json!(self.layers.join(" ")),
+        ]
+    }
+}
+
+const PAD_COLUMNS: [&str; 10] = [
+    "pad",
+    "type",
+    "shape",
+    "x_mm",
+    "y_mm",
+    "rotation_deg",
+    "width_mm",
+    "height_mm",
+    "hole_mm",
+    "layers",
+];
+
+fn pads(node: &Node) -> Vec<Pad> {
+    node.children("pad").map(Pad::read).collect()
+}
+
+/// What the project's rules say about a footprint's holes.
+fn hole_notes(pads: &[Pad], rules: &Rules) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some(min) = rules.minimum("min_through_hole_diameter") {
+        let small = pads.iter().filter_map(|p| p.hole);
+        let small = small.filter(|h| h.0.min(h.1) < min - SAME_MM).count();
+        if small > 0 {
+            notes.push(format!(
+                "{small} holes are smaller than the project's {} mm minimum.",
+                num(min)
+            ));
+        }
+    }
+    if let Some(min) = rules.minimum("min_hole_to_hole") {
+        // Round holes only: a slot's distance depends on how it is turned.
+        let round: Vec<&Pad> = pads
+            .iter()
+            .filter(|p| p.hole.is_some_and(|h| h.0 == h.1))
+            .collect();
+        let r = |p: &Pad| p.hole.map_or(0.0, |h| h.0 / 2.0);
+        let close = (0..round.len()).any(|i| {
+            round[i + 1..].iter().any(|b| {
+                let a = round[i];
+                let d = (a.at.0 - b.at.0).hypot(a.at.1 - b.at.1);
+                d > SAME_MM && d - r(a) - r(b) < min - SAME_MM
+            })
+        });
+        if close {
+            notes.push(format!(
+                "Some holes are closer together than the project's {} mm minimum.",
+                num(min)
+            ));
+        }
+    }
+    notes
+}
+
+pub fn describe(libs: &Libraries, rules: &Rules, id: &str, limit: usize) -> Result<Value, String> {
+    let path = locate(libs, id)?;
+    let (_, node) = load(&path)?;
+    let pads = pads(&node);
+    let mut holes: BTreeMap<String, usize> = BTreeMap::new();
+    for (a, b) in pads.iter().filter_map(|p| p.hole) {
+        let size = if a == b {
+            num(a).to_string()
+        } else {
+            format!("{} x {}", num(a), num(b))
+        };
+        *holes.entry(size).or_default() += 1;
+    }
+    let size = courtyard(&node).map(|c| json!([num(c.width()), num(c.height())]));
+    Ok(json!({
+        "footprint": id,
+        "description": node.value("descr").unwrap_or(""),
+        "courtyard_mm": size,
+        "holes_mm": holes,
+        "pads": table(&PAD_COLUMNS, pads.iter().map(Pad::row).collect(), limit),
+        "notes": hole_notes(&pads, rules),
+        "file": path.display().to_string(),
+    }))
+}
+
+/// Whether a change is meant for a pad.
+fn picks(change: &Value, pad: &Pad) -> bool {
+    let named = change["pads"].as_array().is_none_or(|names| {
+        names.is_empty() || names.iter().any(|n| n.as_str() == Some(pad.name.as_str()))
+    });
+    let hole = f(change, "hole_mm").is_none_or(|h| {
+        pad.hole
+            .is_some_and(|p| p.0 == p.1 && (p.0 - h).abs() < SAME_MM)
+    });
+    named && hole
+}
+
+/// Where the value of a pad's `(head value ...)` stands in the text.
+fn value_span(text: &str, items: &[Range<usize>], head: &str, i: usize) -> Option<Range<usize>> {
+    items
+        .iter()
+        .filter(|r| text[(*r).clone()].starts_with('('))
+        .find_map(|r| {
+            let inner = item_spans(text, r.start).ok()?;
+            (&text[inner.first()?.clone()] == head).then(|| inner.get(i).cloned())?
+        })
+}
+
+/// The footprint's text under a new name and with the changes made.
+fn change(text: &str, name: &str, changes: &[Value]) -> Result<(String, Vec<String>), String> {
+    let bad = |e: sexpr::ParseError| e.to_string();
+    let open = text.find('(').ok_or("The footprint file is empty.")?;
+    let items = item_spans(text, open).map_err(bad)?;
+    let mut edits = vec![(
+        items
+            .get(1)
+            .cloned()
+            .ok_or("The footprint file is broken.")?,
+        quote(name),
+    )];
+    let mut counts = vec![0usize; changes.len()];
+    for span in items
+        .iter()
+        .filter(|r| text[(*r).clone()].starts_with("(pad"))
+    {
+        let node = sexpr::parse(&text[span.clone()]).map_err(bad)?;
+        if !node.is("pad") {
+            continue;
+        }
+        let old = Pad::read(&node);
+        let mut pad = old.clone();
+        let parts = item_spans(text, span.start).map_err(bad)?;
+        for (c, count) in changes.iter().zip(&mut counts) {
+            if !picks(c, &old) {
+                continue;
+            }
+            let mut hit = false;
+            if let (Some(d), Some(h)) = (f(c, "new_hole_mm"), old.hole) {
+                if h.0 != h.1 {
+                    return Err(format!(
+                        "Pad {} has a slot, which cannot be changed here. Name the other pads, or change it in KiCad's footprint editor.",
+                        old.name
+                    ));
+                }
+                pad.hole = Some((d, d));
+                hit = true;
+            }
+            if let Some(size) = c["new_size_mm"].as_array() {
+                if old.special {
+                    return Err(format!(
+                        "Pad {} has a free shape or a different shape per layer, so its size cannot be changed here. Use KiCad's footprint editor.",
+                        old.name
+                    ));
+                }
+                let side = |i: usize| size.get(i).and_then(Value::as_f64);
+                let (w, h) = side(0)
+                    .zip(side(1))
+                    .ok_or("new_size_mm needs a width and a height.")?;
+                if old.shape == "circle" && (w - h).abs() > SAME_MM {
+                    return Err(format!("Pad {} is round, so give it one width.", old.name));
+                }
+                pad.size = (w, h);
+                hit = true;
+            }
+            *count += usize::from(hit);
+        }
+        if let (Some(h), true) = (pad.hole, pad.kind == "thru_hole" && !pad.special) {
+            let changed = pad.hole != old.hole || pad.size != old.size;
+            if changed && h.0.max(h.1) >= pad.size.0.min(pad.size.1) {
+                return Err(format!(
+                    "A {} mm hole leaves no copper on pad {}, which is {} x {} mm. Give a larger new_size_mm too.",
+                    num(h.0), pad.name, num(pad.size.0), num(pad.size.1)
+                ));
+            }
+        }
+        let mut put = |head: &str, i: usize, v: f64| -> Result<(), String> {
+            let at = value_span(text, &parts, head, i)
+                .ok_or_else(|| format!("Pad {} could not be read.", old.name))?;
+            edits.push((at, num(v).to_string()));
+            Ok(())
+        };
+        if let (Some(h), true) = (pad.hole, pad.hole != old.hole) {
+            put("drill", 1, h.0)?;
+        }
+        if pad.size != old.size {
+            put("size", 1, pad.size.0)?;
+            put("size", 2, pad.size.1)?;
+        }
+    }
+    let mut done = Vec::new();
+    for (c, n) in changes.iter().zip(counts) {
+        if n == 0 {
+            return Err(format!(
+                "No pad fits the change {c}. Use get_footprint to see the pads and holes."
+            ));
+        }
+        done.push(format!("{n} pads: {}", label(c)));
+    }
+    edits.sort_by_key(|(r, _)| r.start);
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut from = 0;
+    for (r, new) in edits {
+        out.push_str(&text[from..r.start]);
+        out.push_str(&new);
+        from = r.end;
+    }
+    out.push_str(&text[from..]);
+    Ok((out, done))
+}
+
+fn label(c: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(d) = f(c, "new_hole_mm") {
+        parts.push(format!("hole {} mm", num(d)));
+    }
+    if let Some(s) = c["new_size_mm"].as_array() {
+        let s: Vec<String> = s.iter().map(Value::to_string).collect();
+        parts.push(format!("size {} mm", s.join(" x ")));
+    }
+    parts.join(", ")
+}
+
+/// The project's own library: where it is, and the new library table when it is not listed yet.
+struct Own {
+    dir: PathBuf,
+    table: Option<(PathBuf, String)>,
+}
+
+fn own_library(libs: &Libraries, project: &Path, name: &str) -> Result<Own, String> {
+    let table = project.join("fp-lib-table");
+    let text = if table.is_file() {
+        std::fs::read_to_string(&table)
+            .map_err(|e| format!("Could not read {}: {e}", table.display()))?
+    } else {
+        "(fp_lib_table\n\t(version 7)\n)\n".to_string()
+    };
+    let node =
+        sexpr::parse(&text).map_err(|e| format!("Could not read {}: {e}", table.display()))?;
+    let listed = node.children("lib").any(|l| l.value("name") == Some(name));
+    let dir = project.join(format!("{name}.pretty"));
+    if listed {
+        let path = libs.list.iter().find(|l| l.name == name).map(|l| &l.path);
+        let path = path.cloned().unwrap_or(dir);
+        let inside = path.starts_with(project)
+            && !path.components().any(|c| c == Component::ParentDir)
+            && path.extension().is_some_and(|e| e == "pretty");
+        if !inside {
+            return Err(format!(
+                "Library {name} is not a folder of this project ({}). Give another library name.",
+                path.display()
+            ));
+        }
+        return Ok(Own {
+            dir: path,
+            table: None,
+        });
+    }
+    let open = text.find('(').ok_or("The library table is empty.")?;
+    let last = item_spans(&text, open)
+        .map_err(|e| e.to_string())?
+        .last()
+        .map(|r| r.end)
+        .ok_or("The library table is empty.")?;
+    let row = format!(
+        "\n\t(lib (name {})(type \"KiCad\")(uri {})(options \"\")(descr \"Project footprints\"))",
+        quote(name),
+        quote(&format!("${{KIPRJMOD}}/{name}.pretty"))
+    );
+    let mut new = text;
+    new.insert_str(last, &row);
+    Ok(Own {
+        dir,
+        table: Some((table, new)),
+    })
+}
+
+fn check_name(what: &str, name: &str) -> Result<(), String> {
+    let ends = |c: char| c == ' ' || c == '.';
+    if name.is_empty()
+        || name.contains(|c: char| BAD_IN_NAME.contains(c) || c.is_control())
+        || name.starts_with(ends)
+        || name.ends_with(ends)
+    {
+        return Err(format!("{name:?} cannot be used as a {what} name."));
+    }
+    Ok(())
+}
+
+/// Copies a footprint into the project's library. `library` is its default name.
+pub fn copy(
+    libs: &Libraries,
+    rules: &Rules,
+    project: &Path,
+    library: &str,
+    request: &Value,
+    dry_run: bool,
+) -> Result<Value, String> {
+    let source = s(request, "source").ok_or("Name the footprint to copy.")?;
+    let library = s(request, "library").unwrap_or(library);
+    let changes = request["changes"].as_array().cloned().unwrap_or_default();
+    for c in &changes {
+        if f(c, "new_hole_mm").is_none() && c["new_size_mm"].is_null() {
+            return Err("Every change needs a new_hole_mm or a new_size_mm.".into());
+        }
+        let sizes = c["new_size_mm"].as_array().into_iter().flatten();
+        let mut given = sizes.filter_map(Value::as_f64).chain(f(c, "new_hole_mm"));
+        if given.any(|v| !(0.01..=100.0).contains(&v)) {
+            return Err("Holes and pads must be between 0.01 and 100 mm.".into());
+        }
+    }
+    let from = locate(libs, source)?;
+    let name = match s(request, "name") {
+        Some(n) => n.to_string(),
+        None => stem(&from),
+    };
+    check_name("footprint", &name)?;
+    check_name("library", library)?;
+    let own = own_library(libs, project, library)?;
+    let to = own.dir.join(format!("{name}.kicad_mod"));
+    if to.exists() {
+        return Err(format!(
+            "{library} already has a footprint {name}. Give the copy another name."
+        ));
+    }
+    let (text, _) = load(&from)?;
+    let (new, done) = change(&text, &name, &changes)?;
+    let node = sexpr::parse(&new).map_err(|e| e.to_string())?;
+    let id = format!("{library}:{name}");
+    if !dry_run {
+        std::fs::create_dir_all(&own.dir)
+            .map_err(|e| format!("Could not create {}: {e}", own.dir.display()))?;
+        write(&to, &new)?;
+        if let Some((path, text)) = &own.table {
+            write(path, text)?;
+        }
+    }
+    let mut next = Vec::new();
+    if own.table.is_some() {
+        next.push(format!("If the project is open in KiCad, the user has to close and reopen it: KiCad does not see the new library {library} before that."));
+    }
+    next.push(format!("To use it, set the part's footprint to {id} with edit_schematic, then update_board_from_schematic."));
+    Ok(json!({
+        "footprint": id,
+        "applied": !dry_run,
+        "changed": done,
+        "notes": hole_notes(&pads(&node), rules),
+        "file": to.display().to_string(),
+        "next": next.join(" "),
+    }))
+}
+
+/// Footprints a schematic edit names that the libraries do not have.
+pub fn unknown(libs: &Libraries, request: &Value) -> Vec<String> {
+    let mut seen: Vec<&str> = ["add", "update"]
+        .iter()
+        .filter_map(|k| request[*k].as_array())
+        .flatten()
+        .filter_map(|p| s(p, "footprint"))
+        .filter(|id| !id.is_empty())
+        .collect();
+    seen.sort_unstable();
+    seen.dedup();
+    if libs.list.is_empty() {
+        return Vec::new();
+    }
+    seen.into_iter()
+        .filter_map(|id| locate(libs, id).err())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MODULE: &str = r#"(footprint "MOD"
+	(version 20260206)
+	(layer "F.Cu")
+	(descr "A \"test\" module")
+	(tags "esp radio")
+	(property "Reference" "REF**")
+	(fp_rect (start -3 -2) (end 3 2) (layer "F.CrtYd"))
+	(pad "1" smd rect (at -2 0) (size 1 0.5) (layers "F.Cu" "F.Mask"))
+	(pad "9" thru_hole circle (at 0 0) (size 0.6 0.6) (drill 0.2) (layers "*.Cu"))
+	(pad "9" thru_hole circle (at 0.5 0) (size 0.6 0.6)
+		(drill 0.2 (offset 0.1 0)) (layers "*.Cu"))
+	(pad "S" thru_hole oval (at 2 0) (size 1 2) (drill oval 0.6 1.5) (layers "*.Cu"))
+	(pad "C" smd custom (at 1 0) (size 0.1 0.1) (layers "F.Cu"))
+)
+"#;
+
+    struct Temp(PathBuf);
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn setup(name: &str) -> (Temp, Libraries, PathBuf) {
+        let d = std::env::temp_dir().join(format!("kicad-footlib-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (stock, project) = (d.join("RF.pretty"), d.join("board"));
+        std::fs::create_dir_all(&stock).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(stock.join("MOD.kicad_mod"), MODULE).unwrap();
+        let libs = Libraries {
+            list: vec![Library {
+                name: "RF".into(),
+                path: stock,
+            }],
+            missing: vec![],
+        };
+        (Temp(d), libs, project)
+    }
+
+    #[test]
+    fn finds_and_describes() {
+        let (_t, libs, _) = setup("find");
+        let v = search(&libs, "radio mod", 5);
+        assert_eq!(v["rows"], json!([["RF:MOD", "A \"test\" module"]]));
+        assert_eq!(search(&libs, "usb", 5)["total"], 0);
+        let d = describe(&libs, &Rules::default(), "RF:MOD", 50).unwrap();
+        assert_eq!(d["holes_mm"], json!({"0.2": 2, "0.6 x 1.5": 1}));
+        assert_eq!(d["courtyard_mm"], json!([6, 4]));
+        assert_eq!(d["pads"]["total"], 5);
+        let near = describe(&libs, &Rules::default(), "RF:mod", 5).unwrap_err();
+        assert!(near.contains("Close names: MOD"), "{near}");
+    }
+
+    #[test]
+    fn copies_with_new_holes_and_lists_the_library() {
+        let (_t, libs, project) = setup("copy");
+        let r = json!({"source": "RF:MOD", "name": "MOD_0.3", "changes": [{"hole_mm": 0.2, "new_hole_mm": 0.3}]});
+        let rules = Rules::default();
+        let dry = copy(&libs, &rules, &project, "board", &r, true).unwrap();
+        assert_eq!(dry["applied"], false);
+        assert!(!project.join("board.pretty").exists() && !project.join("fp-lib-table").exists());
+        let v = copy(&libs, &rules, &project, "board", &r, false).unwrap();
+        assert_eq!(v["footprint"], "board:MOD_0.3");
+        assert!(v["next"].as_str().unwrap().contains("reopen"));
+        let file = project.join("board.pretty/MOD_0.3.kicad_mod");
+        let new = std::fs::read_to_string(&file).unwrap();
+        // Only the name and the two holes differ.
+        let want = MODULE
+            .replace("\"MOD\"", "\"MOD_0.3\"")
+            .replace("(drill 0.2", "(drill 0.3");
+        assert_eq!(new, want);
+        let table = std::fs::read_to_string(project.join("fp-lib-table")).unwrap();
+        let node = sexpr::parse(&table).unwrap();
+        assert_eq!(
+            node.child("lib").unwrap().value("uri"),
+            Some("${KIPRJMOD}/board.pretty")
+        );
+        // A second one goes into the same library and leaves the table alone.
+        assert!(copy(&libs, &rules, &project, "board", &r, false)
+            .unwrap_err()
+            .contains("already has"));
+        let r = json!({"source": "RF:MOD"});
+        let v = copy(&libs, &rules, &project, "board", &r, false).unwrap();
+        assert!(!v["next"].as_str().unwrap().contains("reopen"));
+        assert_eq!(
+            std::fs::read_to_string(project.join("fp-lib-table")).unwrap(),
+            table
+        );
+    }
+
+    #[test]
+    fn changes_pad_sizes_by_name() {
+        let changes = [json!({"pads": ["9"], "new_hole_mm": 0.6, "new_size_mm": [1, 1]})];
+        let (new, done) = change(MODULE, "X", &changes).unwrap();
+        assert_eq!(done, ["2 pads: hole 0.6 mm, size 1 x 1 mm"]);
+        let p = pads(&sexpr::parse(&new).unwrap());
+        assert_eq!((p[1].size, p[1].hole), ((1.0, 1.0), Some((0.6, 0.6))));
+        assert_eq!((p[0].size, p[3].size), ((1.0, 0.5), (1.0, 2.0)));
+    }
+
+    #[test]
+    fn refuses_what_would_not_work() {
+        for (c, why) in [
+            (json!({"pads": ["9"], "new_hole_mm": 0.6}), "no copper"),
+            (json!({"pads": ["S"], "new_hole_mm": 0.6}), "slot"),
+            (json!({"pads": ["C"], "new_size_mm": [1, 1]}), "free shape"),
+            (json!({"pads": ["9"], "new_size_mm": [1, 2]}), "round"),
+            (json!({"pads": ["1"], "new_hole_mm": 0.3}), "No pad fits"),
+            (json!({"hole_mm": 0.9, "new_hole_mm": 1}), "No pad fits"),
+        ] {
+            let e = change(MODULE, "X", std::slice::from_ref(&c)).unwrap_err();
+            assert!(e.contains(why), "{c}: {e}");
+        }
+        let (_t, libs, project) = setup("bad");
+        for r in [
+            json!({"source": "RF:MOD", "name": "../x"}),
+            json!({"source": "RF:MOD", "name": ""}),
+            json!({"source": "RF:NO"}),
+            json!({"source": "RF:MOD", "library": "a/b"}),
+            json!({"source": "RF:MOD", "changes": [{"pads": ["9"]}]}),
+            json!({"source": "RF:MOD", "changes": [{"new_hole_mm": 0}]}),
+        ] {
+            assert!(
+                copy(&libs, &Rules::default(), &project, "board", &r, false).is_err(),
+                "{r}"
+            );
+        }
+        assert_eq!(std::fs::read_dir(&project).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_listed_library_outside_the_project_is_left_alone() {
+        let (t, mut libs, project) = setup("outside");
+        let shared = t.0.join("shared.pretty");
+        std::fs::create_dir_all(&shared).unwrap();
+        let table = format!(
+            "(fp_lib_table (lib (name \"shared\")(type \"KiCad\")(uri {})))",
+            quote(&shared.display().to_string())
+        );
+        std::fs::write(project.join("fp-lib-table"), table).unwrap();
+        libs.list.push(Library {
+            name: "shared".into(),
+            path: shared,
+        });
+        let r = json!({"source": "RF:MOD", "library": "shared"});
+        let e = copy(&libs, &Rules::default(), &project, "board", &r, false).unwrap_err();
+        assert!(e.contains("not a folder of this project"), "{e}");
+    }
+
+    #[test]
+    fn names_footprints_that_do_not_exist() {
+        let (_t, libs, _) = setup("unknown");
+        let r = json!({"add": [{"footprint": "RF:MOD"}, {"footprint": "RF:NOPE"}],
+                       "update": [{"footprint": ""}, {"footprint": "X:Y"}, {"value": "1"}]});
+        assert_eq!(unknown(&libs, &r).len(), 2);
+        assert!(unknown(&Libraries::default(), &r).is_empty());
+    }
+}

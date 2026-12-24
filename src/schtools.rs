@@ -7,9 +7,10 @@ use serde_json::{json, Value};
 
 use crate::netlist;
 use crate::project::{self, Inputs};
+use crate::rules::Rules;
 use crate::schematic::iu_to_mm;
-use crate::symlib::{self, Libraries, Machine};
-use crate::{draw, schfile};
+use crate::symlib::{self, Kind, Libraries, Machine};
+use crate::{draw, footlib, schfile};
 
 pub struct Context {
     pub machine: Machine,
@@ -37,6 +38,42 @@ impl Context {
 
     fn libraries(&self) -> Libraries {
         symlib::libraries(&self.machine, self.dir().as_deref())
+    }
+
+    fn footprints(&self) -> Libraries {
+        symlib::libraries_of(&self.machine, self.dir().as_deref(), Kind::Footprints)
+    }
+
+    fn rules(&self) -> Rules {
+        project::locate(&self.inputs, "kicad_pro")
+            .map(|p| Rules::load(Some(&p)))
+            .unwrap_or_default()
+    }
+
+    pub fn search_footprints(&self, query: &str, limit: usize) -> Value {
+        footlib::search(&self.footprints(), query, limit)
+    }
+
+    pub fn footprint(&self, id: &str, limit: usize) -> Result<Value, String> {
+        footlib::describe(&self.footprints(), &self.rules(), id, limit)
+    }
+
+    /// Copies a footprint into the library named after the project.
+    pub fn copy_footprint(&self, request: &Value, dry_run: bool) -> Result<Value, String> {
+        let dir = self
+            .dir()
+            .ok_or("No project is open in KiCad. Give the project's path.")?;
+        let name = project::locate(&self.inputs, "kicad_pro")
+            .and_then(|p| Some(p.file_stem()?.to_string_lossy().into_owned()))
+            .ok_or_else(|| format!("There is no KiCad project in {}.", dir.display()))?;
+        footlib::copy(
+            &self.footprints(),
+            &self.rules(),
+            &dir,
+            &name,
+            request,
+            dry_run,
+        )
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Value {
@@ -104,6 +141,13 @@ impl Context {
         let mut report = o.report;
         report["file"] = json!(o.file.display().to_string());
         report["applied"] = json!(!dry_run);
+        if let Some(w) = report["warnings"].as_array_mut() {
+            w.extend(
+                footlib::unknown(&self.footprints(), request)
+                    .into_iter()
+                    .map(Value::from),
+            );
+        }
         if !dry_run {
             let what = report["summary"].as_str().unwrap_or("").to_string();
             schfile::save(&root, &o.file, &o.before, &o.text, &what)?;

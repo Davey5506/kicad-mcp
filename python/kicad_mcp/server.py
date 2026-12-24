@@ -350,7 +350,7 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
         if plan["errors"]:
             raise ToolError("Nothing was changed. " + " ".join(plan["errors"]))
         if not plan["ops"]:
-            raise ToolError("Nothing to change.")
+            raise ToolError(" ".join(["Nothing to change.", *plan["warnings"]]))
         result = {"summary": plan["summary"], "warnings": plan["warnings"]}
         if dry_run:
             result.update(applied=False, planned=plan["preview"])
@@ -486,7 +486,7 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
         include_vias: bool = True,
         area: Annotated[
             tuple[float, float, float, float] | None,
-            Field(description="Only what lies wholly in this rectangle: [x1, y1, x2, y2] in mm"),
+            Field(description="Only vias centred in this rectangle and tracks with their whole centre line in it: [x1, y1, x2, y2] in mm"),
         ] = None,
         points: Annotated[
             list[tuple[float, float]] | None,

@@ -367,92 +367,9 @@ pub fn plan_arrange(board: &Board, request: &Value) -> Plan {
     plan
 }
 
-fn net_names(board: &Board) -> BTreeSet<String> {
-    board.net_names().into_iter().collect()
-}
-
 #[cfg(test)]
 fn near(a: (f64, f64), b: (f64, f64)) -> bool {
     (a.0 - b.0).abs() <= TOUCH_MM && (a.1 - b.1).abs() <= TOUCH_MM
-}
-
-/// Distance from a point to a line segment, in mm.
-pub(crate) fn seg_distance(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
-    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-    let len2 = dx * dx + dy * dy;
-    let t = if len2 == 0.0 {
-        0.0
-    } else {
-        (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0)
-    };
-    (p.0 - a.0 - t * dx).hypot(p.1 - a.1 - t * dy)
-}
-
-/// What copper sits at a point, as (net, description).
-pub(crate) fn copper_at(board: &Board, p: (f64, f64), layer: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for fp in &board.footprints {
-        for pad in &fp.pads {
-            if pad.on_layer(layer) && pad.contains(p, TOUCH_MM) {
-                out.push((
-                    pad.net.clone(),
-                    format!("pad {}.{}", fp.reference, pad.number),
-                ));
-            }
-        }
-    }
-    for t in board.tracks.iter().filter(|t| t.layer == layer) {
-        if seg_distance(p, t.start, t.end) <= t.width / 2.0 + TOUCH_MM {
-            out.push((t.net.clone(), "a track".into()));
-        }
-    }
-    for v in &board.vias {
-        if (v.at.0 - p.0).hypot(v.at.1 - p.1) <= v.size / 2.0 + TOUCH_MM {
-            out.push((v.net.clone(), "a via".into()));
-        }
-    }
-    out
-}
-
-pub fn plan_via(board: &Board, request: &Value) -> Plan {
-    let mut plan = Plan::default();
-    let net = s(request, "net").unwrap_or("");
-    let (Some(x), Some(y)) = (f(request, "x_mm"), f(request, "y_mm")) else {
-        plan.errors.push("A via needs x_mm and y_mm.".into());
-        return plan;
-    };
-    let diameter = f(request, "diameter_mm").unwrap_or(0.6);
-    let drill = f(request, "drill_mm").unwrap_or(0.3);
-    if !net_names(board).contains(net) {
-        plan.errors
-            .push(format!("There is no net {net:?} on the board."));
-    }
-    if drill.is_nan() || drill <= 0.0 || diameter.is_nan() || diameter <= drill {
-        plan.errors.push(
-            "The via diameter must be larger than its drill, and both more than 0 mm.".into(),
-        );
-    }
-    for layer in &board.copper_layers {
-        for (other, what) in copper_at(board, (x, y), layer) {
-            if !other.is_empty() && other != net {
-                plan.errors.push(format!(
-                    "The via would touch {what} on net {other} on {layer}."
-                ));
-            }
-        }
-    }
-    if let Some(o) = board.outline {
-        if !o.contains(x, y) {
-            plan.warnings
-                .push("The via is outside the board outline.".into());
-        }
-    }
-    plan.ops.push(json!({
-        "op": "via", "net": net, "x_nm": nm(x), "y_nm": nm(y),
-        "diameter_nm": nm(diameter), "drill_nm": nm(drill),
-    }));
-    plan.summary = format!("Add a via on {net}");
-    plan
 }
 
 pub fn plan_lock(board: &Board, request: &Value) -> Plan {
@@ -486,7 +403,7 @@ pub fn plan(board: &Board, request: &Value) -> Plan {
         Some("move") => plan_moves(board, request),
         Some("arrange") => plan_arrange(board, request),
         Some("tracks") => tracks::plan_routes(board, request),
-        Some("via") => plan_via(board, request),
+        Some("via") => tracks::plan_via(board, request),
         Some("delete_routing") => tracks::plan_delete(board, request),
         Some("lock") => plan_lock(board, request),
         Some("add_zone") => zone::plan_add(board, request),
@@ -644,7 +561,7 @@ mod tests {
     fn via_rejects_bad_drill() {
         let p = plan(
             &board(),
-            &json!({"kind": "via", "net": "B", "x_mm": 15, "y_mm": 12, "diameter_mm": 0.3, "drill_mm": 0.4}),
+            &json!({"kind": "via", "net": "B", "x_mm": 18, "y_mm": 12, "diameter_mm": 0.3, "drill_mm": 0.4}),
         );
         assert!(!p.errors.is_empty());
     }

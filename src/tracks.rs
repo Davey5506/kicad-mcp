@@ -4,11 +4,10 @@ use std::collections::HashSet;
 
 use serde_json::{json, Value};
 
-use crate::board::{circle, Board, Pad, Track};
-use crate::edit::{copper_at, f, nm, s, seg_distance, Plan, TOUCH_MM};
+use crate::board::{Board, Track};
+use crate::edit::{f, nm, s, Plan, TOUCH_MM};
+use crate::shape::{arc, between, point_distance, Point};
 use crate::table::num;
-
-type Point = (f64, f64);
 
 /// How many messages of one sort are spelled out.
 const MESSAGE_LIMIT: usize = 12;
@@ -41,79 +40,75 @@ fn at(p: Point) -> String {
     format!("({}, {})", num(p.0), num(p.1))
 }
 
-fn cross(a: Point, b: Point, c: Point) -> f64 {
-    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
-}
-
-/// Distance between two line segments, in mm.
-fn between(a: Point, b: Point, c: Point, d: Point) -> f64 {
-    let apart = |p: f64, q: f64| (p > 0.0 && q < 0.0) || (p < 0.0 && q > 0.0);
-    if apart(cross(a, b, c), cross(a, b, d)) && apart(cross(c, d, a), cross(c, d, b)) {
-        return 0.0;
-    }
-    seg_distance(a, c, d)
-        .min(seg_distance(b, c, d))
-        .min(seg_distance(c, a, b))
-        .min(seg_distance(d, a, b))
-}
-
-/// Distance between a line segment and a pad, in mm.
-fn to_pad(pad: &Pad, a: Point, b: Point) -> f64 {
-    // A rounded pad is a smaller rectangle, or a line or point, grown by the radius.
-    let r = pad.radius;
-    if pad.contains(a, -r) || pad.contains(b, -r) {
-        return 0.0;
-    }
-    let (sin, cos) = pad.angle.to_radians().sin_cos();
-    let corner = |sx: f64, sy: f64| {
-        let (x, y) = (sx * (pad.size.0 / 2.0 - r), sy * (pad.size.1 / 2.0 - r));
-        (pad.at.0 + cos * x + sin * y, pad.at.1 - sin * x + cos * y)
-    };
-    let c = [
-        corner(-1.0, -1.0),
-        corner(1.0, -1.0),
-        corner(1.0, 1.0),
-        corner(-1.0, 1.0),
-    ];
-    (0..4)
-        .map(|i| between(a, b, c[i], c[(i + 1) % 4]))
-        .fold(f64::MAX, f64::min)
-        - r
-}
-
-/// A track as straight lines. An arc becomes short chords.
+/// A track as straight lines that follow its curve.
 fn lines(t: &Track) -> Vec<(Point, Point)> {
-    use std::f64::consts::TAU;
-    let Some((m, (c, r))) = t.mid.and_then(|m| Some((m, circle(t.start, m, t.end)?))) else {
-        return vec![(t.start, t.end)];
+    let points = match t.mid {
+        Some(m) => arc(t.start, m, t.end),
+        None => vec![t.start, t.end],
     };
-    let angle = |p: Point| (p.1 - c.1).atan2(p.0 - c.0);
-    let from = angle(t.start);
-    let turn = |p: Point| (angle(p) - from).rem_euclid(TAU);
-    // The middle point tells which way round the arc goes.
-    let sweep = match turn(t.end) {
-        end if turn(m) < end => end,
-        end => end - TAU,
-    };
-    // Few enough degrees each that the chords stay within a hundredth of the radius.
-    let steps = (sweep.abs() / 0.25).ceil().max(1.0) as usize;
-    let on = |i: usize| match i {
-        0 => t.start,
-        i if i == steps => t.end,
-        i => {
-            let a = from + sweep * i as f64 / steps as f64;
-            (c.0 + r * a.cos(), c.1 + r * a.sin())
+    points.windows(2).map(|w| (w[0], w[1])).collect()
+}
+
+/// Whether copper of a net sits at a point.
+fn meets(board: &Board, net: &str, p: Point, layer: &str) -> bool {
+    let mut pads = board.footprints.iter().flat_map(|f| &f.pads);
+    pads.any(|pad| pad.net == net && pad.on_layer(layer) && pad.distance(p, p) <= TOUCH_MM)
+        || board.tracks.iter().any(|t| {
+            let near = |(a, b)| point_distance(p, a, b) <= t.width / 2.0 + TOUCH_MM;
+            t.net == net && t.layer == layer && lines(t).into_iter().any(near)
+        })
+        || board.vias.iter().any(|v| {
+            v.net == net
+                && board.via_on(v, layer)
+                && point_distance(p, v.at, v.at) <= v.size / 2.0 + TOUCH_MM
+        })
+}
+
+/// What a new via of this net at `p` would run into: a hole that joins all layers
+/// already, so no via is needed, or an error.
+fn hole_at(board: &Board, net: &str, p: Point, drill: f64) -> Option<Result<String, String>> {
+    for fp in &board.footprints {
+        for pad in fp.pads.iter().filter(|pad| pad.hole > 0.0) {
+            let d = point_distance(p, pad.at, pad.at);
+            if d >= (pad.hole + drill) / 2.0 {
+                continue;
+            }
+            let name = format!("pad {}.{}", fp.reference, pad.number);
+            let through = pad.net == net && board.copper_layers.iter().all(|l| pad.on_layer(l));
+            return Some(if through && d <= pad.hole / 2.0 {
+                Ok(name)
+            } else {
+                Err(format!(
+                    "The via at {} would cut into the hole of {name}.",
+                    at(p)
+                ))
+            });
         }
-    };
-    (0..steps).map(|i| (on(i), on(i + 1))).collect()
+    }
+    for v in &board.vias {
+        let d = point_distance(p, v.at, v.at);
+        if d < (v.drill + drill) / 2.0 {
+            let through = v.net == net && board.copper_layers.iter().all(|l| board.via_on(v, l));
+            return Some(if through && d <= TOUCH_MM {
+                Ok("a via".into())
+            } else {
+                Err(format!(
+                    "The via at {} would cut into the hole of the via at {}.",
+                    at(p),
+                    at(v.at)
+                ))
+            });
+        }
+    }
+    None
 }
 
 fn short(net: &str, other: &str) -> bool {
     !other.is_empty() && other != net
 }
 
-/// Adds what a new piece touches on the board: certain shorts to `errors`, and to
-/// `warnings` where only the edge meets a pad, whose corners may be rounded.
+/// Adds what a new piece touches on the board: shorts to `errors`, and to `warnings`
+/// where that depends on corners the pad's shape leaves out.
 fn clashes(board: &Board, piece: &Piece, errors: &mut Vec<String>, warnings: &mut Vec<String>) {
     let half = piece.width / 2.0;
     let what = piece.describe();
@@ -128,17 +123,19 @@ fn clashes(board: &Board, piece: &Piece, errors: &mut Vec<String>, warnings: &mu
             {
                 continue;
             }
-            let reach = pad.size.0.hypot(pad.size.1) / 2.0 + half;
-            if seg_distance(pad.at, piece.a, piece.b) > reach {
+            if point_distance(pad.at, piece.a, piece.b) > pad.reach + half {
                 continue;
             }
-            let d = to_pad(pad, piece.a, piece.b);
+            let d = pad.distance(piece.a, piece.b);
+            if d >= half - TOUCH_MM {
+                continue;
+            }
             let name = format!("pad {}.{} on net {}", fp.reference, pad.number, pad.net);
-            if d <= TOUCH_MM {
+            if !pad.rough {
                 errors.push(format!(
                     "{what} touches {name}, which would short it to {net}."
                 ));
-            } else if d < half - TOUCH_MM {
+            } else {
                 warnings.push(format!("{what} may touch the edge of {name}."));
             }
         }
@@ -161,7 +158,11 @@ fn clashes(board: &Board, piece: &Piece, errors: &mut Vec<String>, warnings: &mu
     }
     for v in &board.vias {
         if short(net, &v.net)
-            && seg_distance(v.at, piece.a, piece.b) < half + v.size / 2.0 - TOUCH_MM
+            && board
+                .copper_layers
+                .iter()
+                .any(|l| piece.on(l) && board.via_on(v, l))
+            && point_distance(v.at, piece.a, piece.b) < half + v.size / 2.0 - TOUCH_MM
         {
             errors.push(format!(
                 "{what} touches a via at {} on net {}, which would short it to {net}.",
@@ -290,6 +291,45 @@ pub fn plan_routes(board: &Board, request: &Value) -> Plan {
         ends.extend(found.into_iter().map(|e| (i, e.0, e.1)));
     }
 
+    // A hole that is there already joins the layers as well as a new via.
+    let mut drilled: Vec<(String, Point, f64)> = Vec::new();
+    pieces.retain(|p| {
+        if p.layer.is_some() {
+            return true;
+        }
+        let drill = f(&routes[p.route], "via_drill_mm").unwrap_or(0.3);
+        let found = hole_at(board, &p.net, p.a, drill).or_else(|| {
+            let near =
+                |d: &&(String, Point, f64)| point_distance(p.a, d.1, d.1) < (d.2 + drill) / 2.0;
+            let (net, there, _) = drilled.iter().find(near)?;
+            Some(
+                if *net == p.net && point_distance(p.a, *there, *there) <= TOUCH_MM {
+                    Ok("a new via".into())
+                } else {
+                    Err(format!(
+                        "The new vias at {} and {} would cut into each other.",
+                        at(p.a),
+                        at(*there)
+                    ))
+                },
+            )
+        });
+        match found {
+            None => drilled.push((p.net.clone(), p.a, drill)),
+            Some(Err(e)) => errors.push(e),
+            // Two routes that meet at a new via are as they should be.
+            Some(Ok(what)) if what == "a new via" => return false,
+            Some(Ok(what)) => {
+                warnings.push(format!(
+                    "No new via at {}: {what} joins the layers there.",
+                    at(p.a)
+                ));
+                return false;
+            }
+        }
+        true
+    });
+
     for piece in &pieces {
         clashes(board, piece, &mut errors, &mut warnings);
         for p in [piece.a, piece.b] {
@@ -318,9 +358,9 @@ pub fn plan_routes(board: &Board, request: &Value) -> Plan {
     for (route, p, layer) in &ends {
         let Some(layer) = layer else { continue };
         let net = s(&routes[*route], "net").unwrap_or("");
-        let meets = copper_at(board, *p, layer).iter().any(|(n, _)| n == net)
+        let meets = meets(board, net, *p, layer)
             || pieces.iter().any(|q| {
-                let near = seg_distance(*p, q.a, q.b) <= q.width / 2.0 + TOUCH_MM;
+                let near = point_distance(*p, q.a, q.b) <= q.width / 2.0 + TOUCH_MM;
                 q.route != *route && q.net == net && q.on(layer) && near
             });
         if !meets {
@@ -345,9 +385,21 @@ pub fn plan_routes(board: &Board, request: &Value) -> Plan {
             }),
         });
     }
+    let filled = board.zones.iter().any(|z| {
+        let hit = |p: &Piece| short(&p.net, &z.net) && z.layers.iter().any(|l| p.on(l));
+        z.keepout.is_none() && !z.fills.is_empty() && pieces.iter().any(hit)
+    });
+    if filled && errors.is_empty() {
+        warnings.push(
+            "The new copper may lie in a filled zone of another net. Call refill_zones when the \
+             routing is done, before run_drc or export_fabrication."
+                .into(),
+        );
+    }
     let vias = pieces.iter().filter(|p| p.layer.is_none()).count();
     let nets: HashSet<&str> = pieces.iter().map(|p| p.net.as_str()).collect();
     let on = match nets.len() {
+        0 => "the board".to_string(),
         1 => pieces[0].net.clone(),
         n => format!("{n} nets"),
     };
@@ -355,6 +407,31 @@ pub fn plan_routes(board: &Board, request: &Value) -> Plan {
     plan.errors = capped(errors);
     plan.warnings = capped(warnings);
     plan
+}
+
+/// One via, as a route of a single point that changes to the last layer.
+pub fn plan_via(board: &Board, request: &Value) -> Plan {
+    let mut plan = Plan::default();
+    let (Some(x), Some(y)) = (f(request, "x_mm"), f(request, "y_mm")) else {
+        plan.errors.push("A via needs x_mm and y_mm.".into());
+        return plan;
+    };
+    let (Some(first), Some(last)) = (board.copper_layers.first(), board.copper_layers.last())
+    else {
+        plan.errors.push("The board has no copper layers.".into());
+        return plan;
+    };
+    if first == last {
+        plan.errors
+            .push("A via needs a board with two or more copper layers.".into());
+        return plan;
+    }
+    let route = json!({
+        "net": request["net"], "layer": first, "points": [[x, y, last]],
+        "via_diameter_mm": f(request, "diameter_mm").unwrap_or(0.6),
+        "via_drill_mm": f(request, "drill_mm").unwrap_or(0.3),
+    });
+    plan_routes(board, &json!({ "routes": [route] }))
 }
 
 /// Such as "3 track segments and 1 via".
@@ -419,9 +496,9 @@ pub fn plan_delete(board: &Board, request: &Value) -> Plan {
     let (mut track_count, mut nets) = (0, HashSet::new());
     for t in &board.tracks {
         let fits = net.is_none_or(|n| n == t.net) && layer.is_none_or(|l| l == t.layer);
-        let whole = inside(t.start) && inside(t.end) && t.mid.is_none_or(inside);
+        let whole = lines(t).into_iter().all(|(a, b)| inside(a) && inside(b));
         let reach = |p: Point| {
-            let near = |(a, b)| seg_distance(p, a, b) <= t.width / 2.0 + TOUCH_MM;
+            let near = |(a, b)| point_distance(p, a, b) <= t.width / 2.0 + TOUCH_MM;
             lines(t).into_iter().any(near)
         };
         if !fits || !whole || t.uuid.is_empty() || !under(&reach) {
@@ -473,7 +550,7 @@ pub fn plan_delete(board: &Board, request: &Value) -> Plan {
                 ""
             };
             plan.errors
-                .push(format!("There are no tracks or vias to remove{why}. An area picks only what lies wholly inside it."));
+                .push(format!("There are no tracks or vias to remove{why}. An area picks a track only if both its ends are inside."));
         }
         return plan;
     }
@@ -596,6 +673,9 @@ mod tests {
         // At this height the curve is at x = 26.43.
         assert_eq!((errors(24.0, 26.2), errors(26.7, 28.0)), (0, 0));
         assert_eq!(errors(26.2, 26.7), 1);
+        // Its sides bulge past a rectangle that holds both ends.
+        let r = json!({"kind": "delete_routing", "area": [24, 12, 26, 18]});
+        assert!(plan(&board, &r).ops.is_empty());
         let r = json!({"kind": "delete_routing", "points": [[27, 15]]});
         assert_eq!(plan(&board, &r).ops[0]["uuids"], json!(["a1"]));
     }
@@ -623,6 +703,122 @@ mod tests {
         assert_eq!(p.errors.len(), 2, "{:?}", p.errors);
         assert!(p.errors.iter().all(|e| e.starts_with("Route 2 (Z)")));
         assert!(!routes(json!([])).errors.is_empty());
+    }
+
+    /// The test board with more on it, asked for one track of net C.
+    fn with(extra: &str, layer: &str, width: f64, from: Point, to: Point) -> Plan {
+        let text = BOARD.replace("(gr_rect", &format!("{extra} (gr_rect"));
+        let r = json!({"kind": "tracks", "net": "C", "layer": layer, "width_mm": width,
+            "points": [[from.0, from.1], [to.0, to.1]]});
+        plan(&parse_board(&text).unwrap(), &r)
+    }
+
+    fn pad(rest: &str) -> String {
+        format!(
+            r#"(footprint "X" (layer "F.Cu") (uuid "u3") (at 25 5 90) (property "Reference" "X1")
+              (pad "1" {rest} (net "B")))"#
+        )
+    }
+
+    #[test]
+    fn the_width_of_a_track_counts() {
+        let p = with("", "F.Cu", 2.0, (5.0, 9.0), (9.0, 9.0));
+        assert!(p.errors[0].contains("pad R1.1"), "{p:?}");
+        assert!(with("", "F.Cu", 1.1, (5.0, 9.0), (9.0, 9.0))
+            .errors
+            .is_empty());
+    }
+
+    #[test]
+    fn pads_have_their_real_copper() {
+        let hits =
+            |pad: &str, from: Point, to: Point| !with(pad, "F.Cu", 0.1, from, to).errors.is_empty();
+        // Copper 2 mm off its hole. The pad is turned by 90 degrees, so +X is up.
+        let off = pad(
+            r#"thru_hole rect (at 0 0 90) (size 1 1) (drill 0.5 (offset 2 0)) (layers "*.Cu")"#,
+        );
+        assert!(hits(&off, (23.0, 3.0), (27.0, 3.0)));
+        assert!(!hits(&off, (23.0, 5.0), (27.0, 5.0)));
+        // A small anchor with a large polygon and a line beside it.
+        let odd = pad(
+            r#"smd custom (at 0 0 90) (size 0.2 0.2) (layers "F.Cu") (options (anchor circle))
+              (primitives (gr_poly (pts (xy 1 -1) (xy 3 -1) (xy 3 1) (xy 1 1)) (width 0) (fill yes))
+                (gr_line (start 0 0) (end -2 0) (width 0.4)))"#,
+        );
+        assert!(hits(&odd, (24.5, 3.5), (24.6, 3.0)));
+        assert!(hits(&odd, (23.0, 6.5), (27.0, 6.5)));
+        assert!(!hits(&odd, (23.0, 4.5), (27.0, 4.5)));
+        // Cut corners are not modelled, so they only warn.
+        let cut =
+            pad(r#"smd roundrect (at 0 0 90) (size 1 1) (layers "F.Cu") (chamfer_ratio 0.4)"#);
+        let p = with(&cut, "F.Cu", 0.1, (24.0, 5.0), (26.0, 5.0));
+        assert!(
+            p.errors.is_empty() && p.warnings[0].contains("may touch"),
+            "{p:?}"
+        );
+    }
+
+    #[test]
+    fn a_blind_via_is_only_on_its_layers() {
+        let text = BOARD
+            .replace(
+                r#"(2 "B.Cu" signal)"#,
+                r#"(4 "In1.Cu" signal) (2 "B.Cu" signal)"#,
+            )
+            .replace(r#"(via (at 15 10)"#, r#"(via blind (at 15 10)"#)
+            .replace(
+                r#"(layers "F.Cu" "B.Cu") (net "B")"#,
+                r#"(layers "F.Cu" "In1.Cu") (net "B")"#,
+            );
+        let b = parse_board(&text).unwrap();
+        let errors = |layer: &str| {
+            let r = json!({"kind": "tracks", "net": "C", "layer": layer, "points": [[13, 9.8], [17, 9.8]]});
+            plan(&b, &r).errors.len()
+        };
+        assert_eq!((errors("In1.Cu"), errors("B.Cu")), (1, 1)); // B.Cu holds the end of t2
+        let far = json!({"kind": "tracks", "net": "C", "layer": "B.Cu", "points": [[13, 9.65], [17, 9.65]]});
+        assert!(plan(&b, &far).errors.is_empty());
+    }
+
+    #[test]
+    fn a_via_is_not_put_on_another_hole() {
+        // The board's own via at (15, 10) already joins the layers.
+        let p = routes(json!([{"net": "B", "points": [[11, 10], [15, 10, "B.Cu"], [15, 16]]}]));
+        assert!(
+            p.errors.is_empty() && p.ops.iter().all(|o| o["op"] == "track"),
+            "{p:?}"
+        );
+        assert!(p.warnings[0].contains("No new via"));
+        let p = routes(json!([{"net": "B", "points": [[15.1, 10, "B.Cu"]]}]));
+        assert!(p.errors[0].contains("cut into"), "{p:?}");
+        // Two new routes that change layer at the same point share one via.
+        let p = routes(json!([
+            {"net": "A", "points": [[5, 5], [6, 5, "B.Cu"]]},
+            {"net": "A", "points": [[6, 5, "B.Cu"], [7, 5]]},
+        ]));
+        assert_eq!(p.summary, "Add 2 track segments and 1 via on A");
+        // The hole of a pad does too.
+        let hole = pad(r#"thru_hole circle (at 0 0) (size 1.5 1.5) (drill 0.8) (layers "*.Cu")"#);
+        let b = parse_board(&BOARD.replace("(gr_rect", &format!("{hole} (gr_rect"))).unwrap();
+        let p = plan(
+            &b,
+            &json!({"kind": "via", "net": "B", "x_mm": 25, "y_mm": 5}),
+        );
+        assert!(
+            p.ops.is_empty() && p.warnings[0].contains("pad X1.1"),
+            "{p:?}"
+        );
+    }
+
+    #[test]
+    fn asks_for_a_refill_where_a_zone_is_filled() {
+        let zone = r#"(zone (net "B") (layer "B.Cu") (uuid "z1") (polygon (pts (xy 1 1) (xy 29 1) (xy 29 19)))
+          (filled_polygon (layer "B.Cu") (pts (xy 1 1) (xy 29 1) (xy 29 19))))"#;
+        let warned = |layer: &str| {
+            let p = with(zone, layer, 0.2, (20.0, 3.0), (22.0, 3.0));
+            p.warnings.iter().any(|w| w.contains("refill_zones"))
+        };
+        assert!(warned("B.Cu") && !warned("F.Cu"));
     }
 
     #[test]

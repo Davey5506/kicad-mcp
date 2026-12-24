@@ -123,6 +123,11 @@ fn outdated(running: Option<String>, installed: Option<String>) -> Option<String
     status::outdated(running.as_deref(), installed.as_deref())
 }
 
+#[pyfunction]
+fn turn_nm(x: i64, y: i64, center_x: i64, center_y: i64, degrees: f64) -> (i64, i64) {
+    board::turn_nm((x, y), (center_x, center_y), degrees)
+}
+
 /// A design read from the schematic files and the board. Views come back as
 /// JSON text for the Python layer to pass on unchanged.
 #[pyclass(name = "Design", frozen)]
@@ -536,6 +541,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(router_progress, m)?)?;
     m.add_function(wrap_pyfunction!(router_plan, m)?)?;
     m.add_function(wrap_pyfunction!(router_verdict, m)?)?;
+    m.add_function(wrap_pyfunction!(turn_nm, m)?)?;
     m.add_class::<PyDesign>()?;
     m.add_class::<PySchematic>()?;
     Ok(())

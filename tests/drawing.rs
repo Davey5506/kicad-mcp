@@ -224,6 +224,34 @@ fn later_edits_keep_to_the_blocks() {
 }
 
 #[test]
+fn the_paper_can_be_changed() {
+    let b = Bench::new("paper");
+    b.supply();
+    let before = std::fs::read_to_string(b.file("t.kicad_sch")).unwrap();
+    let done = b.edit(json!({"paper": "a3 portrait"})).unwrap();
+    assert_eq!(done["paper"], "A3 portrait");
+    assert_eq!(done["warnings"], json!([]));
+    let text = std::fs::read_to_string(b.file("t.kicad_sch")).unwrap();
+    // Nothing else changes.
+    assert_eq!(
+        text,
+        before.replace("(paper \"A4\")", "(paper \"A3\" portrait)")
+    );
+    let small = b.edit(json!({"paper": "A5"})).unwrap();
+    assert_eq!(small["paper"], "A5");
+    for bad in ["A9", "A4 sideways", "A4 portrait x"] {
+        assert!(b.edit(json!({"paper": bad})).unwrap_err().contains(bad));
+    }
+    // A named paper is kept, even when it is too small.
+    let parts: Vec<Value> = (1..=200)
+        .map(|i| json!({"lib_id": "parts:R", "reference": format!("R{}", i + 10)}))
+        .collect();
+    let done = b.edit(json!({"add": parts, "paper": "A5"})).unwrap();
+    assert_eq!(done["paper"], "A5");
+    assert_eq!(done["warnings"].as_array().unwrap().len(), 1, "{done}");
+}
+
+#[test]
 fn upright_paper_grows_upright() {
     let b = Bench::new("upright");
     let file = b.file("t.kicad_sch");

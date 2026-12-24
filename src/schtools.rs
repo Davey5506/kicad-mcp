@@ -245,7 +245,7 @@ fn read(root: &Path, sheet: Option<&str>, references: &[String]) -> Result<Value
     }
     let mut out = json!({
         "file": root.with_file_name(&name).display().to_string(),
-        "paper": file.paper,
+        "paper": crate::draw::paper_name(&file.paper, file.size),
         "sheets": sheets,
         "part_count": parts.len(),
         "pin_columns": ["number", "name", "net"],

@@ -466,6 +466,8 @@ struct Sheet<'a> {
     blocks: HashMap<(String, u32), usize>,
     /// Room kept for power flags.
     flags: Option<Pt>,
+    /// The request names the paper, so it stays.
+    paper_asked: bool,
 }
 
 fn split_reference(r: &str) -> (&str, Option<u32>) {
@@ -1582,6 +1584,33 @@ fn whole_page(size: (f64, f64)) -> (Rect, Rect) {
 /// A size of paper: its name, its size in mm and whether it is turned upright.
 type Paper = (String, (f64, f64), bool);
 
+/// The paper as people write it: its name, and whether it stands upright.
+pub fn paper_name(name: &str, (w, h): (f64, f64)) -> String {
+    let upright = if w < h { " portrait" } else { "" };
+    format!("{name}{upright}")
+}
+
+/// Reads a paper size such as "A3" or "A3 portrait".
+fn read_paper(asked: &str) -> Result<Paper, String> {
+    let mut words = asked.split_whitespace();
+    let name = words.next().unwrap_or("");
+    let upright = match words.next().map(str::to_ascii_lowercase).as_deref() {
+        None | Some("landscape") => Some(false),
+        Some("portrait") => Some(true),
+        _ => None,
+    };
+    let known = schematic::PAPERS.iter().copied().flatten();
+    let found = known.clone().find(|p| p.0.eq_ignore_ascii_case(name));
+    match (found, upright, words.next()) {
+        (Some(p), Some(true), None) => Ok((p.0.into(), (p.2, p.1), true)),
+        (Some(p), Some(false), None) => Ok((p.0.into(), (p.1, p.2), false)),
+        _ => Err(format!(
+            "Unknown paper {asked:?}. Use one of {}, with \" portrait\" after it for an upright page.",
+            known.map(|p| p.0).collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
+
 /// The sheet's paper and the larger ones of the same series, smallest first.
 fn papers(file: &SheetFile) -> Vec<Paper> {
     let upright = file.size.0 < file.size.1;
@@ -1994,7 +2023,10 @@ fn add_parts(sheet: &mut Sheet, adds: &[Add], connects: &[Connect]) {
             letters: c.net.as_ref().map_or(8, |n| n.chars().count() as i64),
         })
         .collect();
-    let papers = papers(&sheet.file);
+    let mut papers = papers(&sheet.file);
+    if sheet.paper_asked {
+        papers.truncate(1);
+    }
     let mut paper = 0;
     let free = adds.iter().all(|a| a.at.is_none());
     let bare = s.parts.is_empty() && s.wires.is_empty() && s.sheets.is_empty();
@@ -2215,7 +2247,7 @@ fn add_parts(sheet: &mut Sheet, adds: &[Add], connects: &[Connect]) {
     let off = |at: Pt| !whole.grow(to_iu(10.0)).contains(at) || corner.contains(at);
     if out.iter().any(|&i| off(sheet.scene.parts[i].at)) {
         sheet.warnings.push(format!(
-            "Some parts are outside the {} page. Move them or choose larger paper in KiCad's page settings.",
+            "Some parts are outside the {} page. Move them or choose larger paper with the paper option.",
             papers[paper].0
         ));
     }
@@ -2793,6 +2825,7 @@ pub fn plan(libs: &Libraries, root: &Path, request: &Value) -> Result<Outcome, S
         warnings: Vec::new(),
         blocks: HashMap::new(),
         flags: None,
+        paper_asked: false,
     };
     // Wires first. If they cannot be drawn safely, labels always can.
     match draw(make(), request, false) {
@@ -2830,6 +2863,14 @@ fn draw(mut sheet: Sheet, request: &Value, labels_only: bool) -> Result<(String,
     } else {
         Vec::new()
     };
+    let paper = st(request, "paper").map(str::trim);
+    let paper = match paper.filter(|p| !p.is_empty()).map(read_paper) {
+        Some(Err(e)) => {
+            errors.push(e);
+            None
+        }
+        p => p.and_then(Result::ok),
+    };
     let adds = read_adds(&mut sheet, request, &mut errors);
     let asked = read_connects(&mut sheet, request, &mut errors);
     let own = connects.len();
@@ -2837,6 +2878,11 @@ fn draw(mut sheet: Sheet, request: &Value, labels_only: bool) -> Result<(String,
     if !errors.is_empty() {
         errors.dedup();
         return Err(fail(errors.join(" ")));
+    }
+    if let Some(p) = &paper {
+        sheet.set_paper(p);
+        sheet.paper_asked = true;
+        (sheet.file.paper, sheet.file.size) = (p.0.clone(), p.1);
     }
     add_parts(&mut sheet, &adds, &connects);
     for n in list(request, "notes") {
@@ -2955,6 +3001,20 @@ fn draw(mut sheet: Sheet, request: &Value, labels_only: bool) -> Result<(String,
             .warnings
             .push("Wires would have touched other nets, so labels were used instead.".into());
     }
+    if paper.is_some() {
+        let (w, h) = sheet.file.size;
+        let inside = Rect::of(
+            (to_iu(10.0), to_iu(10.0)),
+            (to_iu(w - 10.0), to_iu(h - 10.0)),
+        );
+        let off = |e: Rect| e.l < inside.l || e.t < inside.t || e.r > inside.r || e.b > inside.b;
+        let told = sheet.warnings.iter().any(|w| w.contains("outside the"));
+        if !told && sheet.scene.extent().is_some_and(off) {
+            sheet
+                .warnings
+                .push("Part of the drawing is outside the border of the new paper.".into());
+        }
+    }
     let ids = nets_by_pin(&after);
     for net in &sheet.keep {
         let mut on = net.iter().filter_map(|p| ids.get(p));
@@ -3024,6 +3084,9 @@ fn draw(mut sheet: Sheet, request: &Value, labels_only: bool) -> Result<(String,
             said.push(format!("{}{s}", what.replace("{}", &n.to_string())));
         }
     }
+    if let Some(p) = &paper {
+        said.push(format!("set the paper to {}", paper_name(&p.0, p.1)));
+    }
     if said.is_empty() {
         return Err(fail("Nothing was asked for.".into()));
     }
@@ -3032,6 +3095,7 @@ fn draw(mut sheet: Sheet, request: &Value, labels_only: bool) -> Result<(String,
     let report = json!({
         "summary": summary,
         "sheet": sheet.name,
+        "paper": paper_name(&sheet.file.paper, sheet.file.size),
         "added": added,
         "nets": nets,
         "warnings": sheet.warnings,

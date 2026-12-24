@@ -316,9 +316,9 @@ Versions are `x.y.z`: major version, minor version and bug fix revision.
 * **Major version:** the same, such as `1.0.0`.
 
 `packaging/release_version.py` prints the version of the checked-out commit. The
-numbering started again at `0.1.0` in December 2026; releases `v0.1.45` to
-`v0.1.53` are older. `version_epoch` in `packaging/kicad/metadata.json` tells
-KiCad so. Never lower it.
+numbering started again at `0.1.0` in December 2026. Builds before that count as
+`0.0.x`, although their tags and files say `0.1.45` to `0.1.53`. `version_epoch`
+in `packaging/kicad/metadata.json` makes KiCad treat them as older. Never lower it.
 
 The last job sends the plugin to the Cloudflare Worker in `packaging/downloads`,
 which KiCad gets updates from. It keeps the 30 newest versions. The job signs in

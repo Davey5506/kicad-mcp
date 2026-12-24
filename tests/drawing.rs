@@ -186,8 +186,17 @@ fn later_edits_keep_to_the_blocks() {
     let at = places(&text());
     let far = |x: &str, y: &str| (at[x].0 - at[y].0).abs() + (at[x].1 - at[y].1).abs();
     assert!(far("C1", "R3").min(far("C1", "R4")) < 60.0, "{at:?}");
+    // Neither is there a second title when a note stands between the title and the parts.
+    let title = kicad_core::schematic::parse_sheet(&text()).unwrap();
+    let title = title.texts.iter().find(|t| t.text == "TWO").unwrap().at;
+    let mm = kicad_core::schematic::iu_to_mm;
+    b.edit(json!({"notes": [{"text": "note", "x_mm": mm(title.0), "y_mm": mm(title.1) + 2.54}]}))
+        .unwrap();
+    b.edit(json!({"add": [{"lib_id": "parts:C", "reference": "C2", "block": "TWO"}]}))
+        .unwrap();
+    assert_eq!(text().matches("(text \"TWO\"").count(), 1);
     // Drawing everything again leaves one title for each block, and the blocks.
-    b.edit(json!({"remove": ["R1", "R2", "R3", "R4", "C1"]}))
+    b.edit(json!({"remove": ["R1", "R2", "R3", "R4", "C1", "C2"]}))
         .unwrap();
     b.edit(first).unwrap();
     for title in ["ONE", "TWO"] {
@@ -195,6 +204,27 @@ fn later_edits_keep_to_the_blocks() {
         assert_eq!(text().matches(&title).count(), 1);
     }
     assert_eq!(text().matches("(label \"A\"").count(), 2);
+}
+
+#[test]
+fn upright_paper_grows_upright() {
+    let b = Bench::new("upright");
+    let file = b.file("t.kicad_sch");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let upright = text.replace("(paper \"A4\")", "(paper \"A4\" portrait)");
+    assert_ne!(text, upright);
+    std::fs::write(&file, upright).unwrap();
+    // With one position given, the rest of the block still finds room.
+    let mut parts: Vec<Value> = (1..=90)
+        .map(|i| json!({"lib_id": "parts:R", "reference": format!("R{i}"), "block": "X"}))
+        .collect();
+    parts[0]["x_mm"] = json!(50.8);
+    parts[0]["y_mm"] = json!(50.8);
+    b.edit(json!({"add": parts})).unwrap();
+    let text = std::fs::read_to_string(&file).unwrap();
+    let (w, h) = kicad_core::schematic::parse_sheet(&text).unwrap().size;
+    assert!(h > w && w > 210.0, "{w} {h}");
+    assert!(places(&text).values().all(|p| p.0 < w && p.1 < h));
 }
 
 #[test]

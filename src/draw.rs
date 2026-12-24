@@ -899,8 +899,9 @@ impl<'a> Sheet<'a> {
         self.scene.notes.push(text_rect(at, text, RIGHT, false));
     }
 
-    fn set_paper(&mut self, paper: &str) {
-        let line = format!("(paper {})", quote(paper));
+    fn set_paper(&mut self, (name, _, upright): &Paper) {
+        let upright = if *upright { " portrait" } else { "" };
+        let line = format!("(paper {}{upright})", quote(name));
         if let Ok(t) = rewrite(&self.text, |_, n| {
             if n.is("paper") {
                 Do::Replace(line.clone())
@@ -912,30 +913,26 @@ impl<'a> Sheet<'a> {
         }
     }
 
-    /// The title each part stands under. Titles of blocks that have lost all their parts and
-    /// are drawn anew go away.
-    fn owners(&mut self, names: &[Option<&str>]) -> Vec<Option<String>> {
-        let owners = titled_parts(&self.file, &self.scene.parts);
-        let left = |text: &str| {
-            names.contains(&Some(text)) && !owners.iter().any(|o| o.as_deref() == Some(text))
-        };
-        if self.file.texts.iter().any(|t| left(&t.text)) {
-            let done = rewrite(&self.text, |_, n| {
-                if n.is("text") && n.arg(0).is_some_and(left) {
-                    Do::Drop
-                } else {
-                    Do::Keep
-                }
-            });
-            if let Ok(t) = done {
-                self.text = t;
-                self.scene.notes.clear();
-                let kept = self.file.texts.iter().filter(|t| !left(&t.text));
-                self.scene.notes.extend(kept.map(note_rect));
-                self.file.texts.retain(|t| !left(&t.text));
-            }
+    /// Once a sheet has no parts, the titles of blocks that are drawn anew go away.
+    fn drop_titles(&mut self, names: &[Option<&str>]) {
+        let old = |text: &str| names.contains(&Some(text));
+        if self.scene.parts.iter().any(|p| !p.power)
+            || !self.file.texts.iter().any(|t| old(&t.text))
+        {
+            return;
         }
-        owners
+        let done = rewrite(&self.text, |_, n| {
+            if n.is("text") && n.arg(0).is_some_and(old) {
+                Do::Drop
+            } else {
+                Do::Keep
+            }
+        });
+        if let Ok(text) = done {
+            self.text = text;
+            self.file.texts.retain(|t| !old(&t.text));
+            self.scene.notes = self.file.texts.iter().map(note_rect).collect();
+        }
     }
 
     /// The block a pin's part was placed in by this edit.
@@ -1066,19 +1063,15 @@ impl<'a> Sheet<'a> {
                 let mine = of(g);
                 let from = self.ports(&wires, &|x| mine.contains(&x));
                 // Wires stay inside a block, unless they are asked for. Labels join blocks.
-                let blocks = |g: usize| -> HashSet<usize> {
-                    let own = pins.iter().filter(|&&p| named.pin(p) == g);
-                    own.filter_map(|&p| self.block_of(p)).collect()
-                };
-                let here = blocks(g);
+                let own = pins.iter().filter(|&&p| named.pin(p) == g);
+                let here: HashSet<usize> = own.filter_map(|&p| self.block_of(p)).collect();
                 let near: HashSet<usize> = pins
                     .iter()
                     .filter(|&&p| {
-                        let there = blocks(named.pin(p));
+                        let there = self.block_of(p);
                         matches!(c.look, Look::Wire)
                             || here.is_empty()
-                            || there.is_empty()
-                            || !here.is_disjoint(&there)
+                            || there.is_none_or(|b| here.contains(&b))
                     })
                     .map(|&p| wires.pin(p))
                     .collect();
@@ -1580,25 +1573,31 @@ fn whole_page(size: (f64, f64)) -> (Rect, Rect) {
     (Rect { b, ..p }, corner)
 }
 
+/// A size of paper: its name, its size in mm and whether it is turned upright.
+type Paper = (String, (f64, f64), bool);
+
 /// The sheet's paper and the larger ones of the same series, smallest first.
-fn papers(file: &SheetFile) -> Vec<(String, (f64, f64))> {
-    let mut out = vec![(file.paper.clone(), file.size)];
+fn papers(file: &SheetFile) -> Vec<Paper> {
+    let upright = file.size.0 < file.size.1;
+    let turned = |(w, h): (f64, f64)| if upright { (h, w) } else { (w, h) };
+    let mut out = vec![(file.paper.clone(), file.size, upright)];
     for series in schematic::PAPERS {
-        let same = |p: &(&str, f64, f64)| p.0 == file.paper && (p.1, p.2) == file.size;
-        if let Some(i) = series.iter().position(same) {
-            let larger = &series[i + 1..];
-            out.extend(larger.iter().map(|p| (p.0.to_string(), (p.1, p.2))));
+        if let Some(i) = series.iter().position(|p| p.0 == file.paper) {
+            let larger = series[i + 1..].iter();
+            out.extend(larger.map(|p| (p.0.to_string(), turned((p.1, p.2)), upright)));
         }
     }
     out
 }
 
-/// The parts that stand under each title on the sheet: for a part, the closest text above it.
+/// The title each part stands under: the closest text above it. This is a guess, good
+/// enough to choose where more parts of a block go.
 fn titled_parts(file: &SheetFile, parts: &[Part]) -> Vec<Option<String>> {
     let owner = |p: &Part| {
         let e = p.extent();
         let above = file.texts.iter().filter(|t| t.at.1 < e.b && t.at.0 < e.r);
         above
+            .filter(|_| !p.power)
             .min_by_key(|t| (e.l - t.at.0).max(0) + (e.t - t.at.1).max(0))
             .map(|t| t.text.clone())
     };
@@ -1933,7 +1932,7 @@ fn add_parts(sheet: &mut Sheet, adds: &[Add], connects: &[Connect]) {
         })
         .collect();
     let names: Vec<Option<&str>> = adds.iter().map(|a| a.block.as_deref()).collect();
-    let owners = sheet.owners(&names);
+    sheet.drop_titles(&names);
     let s = &sheet.scene;
     let mut existing: Vec<Spot> = s
         .parts
@@ -1983,47 +1982,30 @@ fn add_parts(sheet: &mut Sheet, adds: &[Add], connects: &[Connect]) {
     let bare = s.parts.is_empty() && s.wires.is_empty() && s.sheets.is_empty();
 
     // Parts join the parts of their block that have a place, on the sheet or by request.
-    let signals = |nets: &[Option<usize>]| -> HashSet<usize> {
-        let own = nets.iter().flatten().copied();
-        own.filter(|n| place_nets[*n].power.is_none()).collect()
-    };
-    let mut homes: Vec<(&str, Rect, HashSet<usize>)> = Vec::new();
-    let mut join = |name: &'_ str, area: Rect, own: HashSet<usize>| {
-        let name = names.iter().flatten().find(|n| **n == name);
-        if let Some(name) = name {
-            match homes.iter_mut().find(|h| h.0 == *name) {
-                Some(h) => {
-                    h.1 = h.1.union(area);
-                    h.2.extend(own);
-                }
-                None => homes.push((*name, area, own)),
-            }
-        }
-    };
-    for (p, owner) in s.parts.iter().zip(&owners) {
-        if let Some(name) = owner {
-            join(name, p.full(), signals(&look_net(&p.reference, &p.pins)));
-        }
-    }
+    let given: Vec<bool> = wants.iter().map(|w| w.at.is_some()).collect();
     let extent = |w: &Want, at: Pt, turn: Turn| {
         let (pins, body) = shape_at(w.lib, w.unit, 1, at, turn);
         pins.iter().fold(body, |r, p| r.with(p.at))
     };
-    for (w, name) in wants.iter().zip(&names) {
-        if let (Some(at), Some(name)) = (w.at, name) {
-            let area = extent(w, at, w.turn.unwrap_or_default());
-            join(name, area, signals(&w.nets));
+    let mut homes: BTreeMap<&str, Rect> = BTreeMap::new();
+    let owners = titled_parts(&sheet.file, &s.parts);
+    for name in names.iter().copied().flatten() {
+        let titles = sheet.file.texts.iter().filter(|t| t.text == name);
+        let titles: Vec<Rect> = titles.map(note_rect).collect();
+        let old = s.parts.iter().zip(&owners);
+        let old = old.filter(|(_, o)| !titles.is_empty() && o.as_deref() == Some(name));
+        let new = wants.iter().zip(&names).filter(|(_, n)| **n == Some(name));
+        let new = new.filter_map(|(w, _)| Some(extent(w, w.at?, w.turn.unwrap_or_default())));
+        let all = titles.iter().copied().chain(old.map(|(p, _)| p.full()));
+        if let Some(area) = bounds(all.chain(new)) {
+            homes.insert(name, area);
         }
     }
-    let home = |i: usize| homes.iter().position(|h| Some(h.0) == names[i]);
-    for (i, w) in wants.iter_mut().enumerate() {
-        if let (None, Some(h)) = (w.at, home(i)) {
-            let tied = !signals(&w.nets).is_disjoint(&homes[h].2);
-            w.below = (!tied).then_some(homes[h].1);
-        }
+    for (w, name) in wants.iter_mut().zip(&names) {
+        w.below = name.and_then(|n| homes.get(n).copied());
     }
     let placed: Vec<usize> = (0..adds.len())
-        .filter(|&i| wants[i].at.is_some() || home(i).is_some())
+        .filter(|&i| given[i] || wants[i].below.is_some())
         .collect();
     let mut first = Placer::new(existing.clone(), place_nets.clone(), page(papers[0].1));
     let own: Vec<&Want> = placed.iter().map(|&i| &wants[i]).collect();
@@ -2031,25 +2013,32 @@ fn add_parts(sheet: &mut Sheet, adds: &[Add], connects: &[Connect]) {
     for (&i, (at, turn)) in placed.iter().zip(at) {
         (wants[i].at, wants[i].turn) = (Some(at), Some(turn));
     }
-    for (h, (name, ..)) in homes.iter().enumerate() {
-        // Counted from the end, away from the numbers of new blocks.
-        let id = usize::MAX - h;
-        for (p, owner) in s.parts.iter().zip(&owners) {
-            if owner.as_deref() == Some(name) {
-                sheet.blocks.insert((p.reference.clone(), p.unit), id);
-            }
-        }
-        for a in adds.iter().filter(|a| a.block.as_deref() == Some(name)) {
-            sheet.blocks.insert((a.reference.clone(), a.unit), id);
-        }
-    }
 
-    let seen: HashSet<usize> = s
-        .parts
-        .iter()
+    // Parts without a block that connect to those, also by way of each other, go beside them.
+    let signals = |nets: &[Option<usize>]| -> HashSet<usize> {
+        let own = nets.iter().flatten().copied();
+        own.filter(|n| place_nets[*n].power.is_none()).collect()
+    };
+    let old = s.parts.iter();
+    let mut seen: HashSet<usize> = old
         .flat_map(|p| signals(&look_net(&p.reference, &p.pins)))
         .chain(placed.iter().flat_map(|&i| signals(&wants[i].nets)))
         .collect();
+    let unnamed: Vec<HashSet<usize>> = (0..adds.len())
+        .filter(|&i| names[i].is_none() && wants[i].at.is_none())
+        .map(|i| signals(&wants[i].nets))
+        .collect();
+    loop {
+        let before = seen.len();
+        for nets in &unnamed {
+            if !nets.is_disjoint(&seen) {
+                seen.extend(nets);
+            }
+        }
+        if seen.len() == before {
+            break;
+        }
+    }
     let kinds: Vec<Kind> = (0..adds.len())
         .map(|i| match names[i] {
             _ if wants[i].at.is_some() => Kind::Placed,
@@ -2107,32 +2096,34 @@ fn add_parts(sheet: &mut Sheet, adds: &[Add], connects: &[Connect]) {
     let all: Vec<&Want> = wants.iter().collect();
     let mut placer = Placer::new(existing, place_nets, page(papers[paper].1));
     let mut spots = placer.arrange(&all);
-    let area = |only: Option<&str>, spots: &[(Pt, Turn)]| {
-        let own = wants.iter().zip(spots).zip(&names);
-        bounds(
-            own.filter(|(_, name)| only.is_none() || **name == only)
-                .map(|((w, (at, turn)), _)| extent(w, *at, *turn)),
-        )
+    let area = |only: &dyn Fn(usize) -> bool, spots: &[(Pt, Turn)]| {
+        let own = wants
+            .iter()
+            .zip(spots)
+            .enumerate()
+            .filter(|(i, _)| only(*i));
+        bounds(own.map(|(_, (w, (at, turn)))| extent(w, *at, *turn)))
     };
     // Parts that were given a position have no title yet.
-    for (name, ..) in &homes {
+    for name in homes.keys() {
         let known = sheet.file.texts.iter().any(|t| t.text == *name);
-        if let (false, Some(a)) = (known, area(Some(name), &spots)) {
+        if let (false, Some(a)) = (known, area(&|i| names[i] == Some(name), &spots)) {
             let taken = placer.room();
             let up = |k: i64| ((a.l, a.t - (8 + k) * GRID), name.to_string());
             let free = |t: &(Pt, String)| {
                 let r = title_rect(t);
-                r.t > to_iu(12.0) && taken.iter().all(|b| !b.hits(r))
+                let titles = titles.iter().map(title_rect);
+                r.t > to_iu(12.0) && taken.iter().copied().chain(titles).all(|b| !b.hits(r))
             };
-            titles.push((0..20).map(up).find(free).unwrap_or(up(0)));
+            let title = (0..20).map(up).find(free).unwrap_or(up(0));
+            titles.push(title);
         }
     }
-    if bare && free && whole {
-        // A fresh drawing: pick paper that holds it and centre it there, unless there is text.
-        let b = area(None, &spots)
-            .unwrap_or(Rect::at((0, 0)))
-            .grow(8 * GRID);
-        let fits = |p: &(String, (f64, f64))| {
+    if let (true, true, Some(b)) = (bare, whole, area(&|i| !given[i], &spots)) {
+        // A fresh drawing: pick paper that holds it. Centre it there if nothing has a place.
+        let b = b.grow(8 * GRID);
+        let empty = empty && free;
+        let fits = |p: &Paper| {
             let page = page(p.1);
             let inside = b.r <= page.r && b.b <= page.b;
             page.width() >= b.width() && page.height() >= b.height() && (empty || inside)
@@ -2149,7 +2140,7 @@ fn add_parts(sheet: &mut Sheet, adds: &[Add], connects: &[Connect]) {
         }
     }
     if paper > 0 {
-        sheet.set_paper(&papers[paper].0);
+        sheet.set_paper(&papers[paper]);
     }
     for (at, title) in titles {
         sheet.put_note(at, &title);

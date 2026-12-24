@@ -113,7 +113,7 @@ pub struct Want<'a> {
     pub nets: Vec<Option<usize>>,
     pub at: Option<Pt>,
     pub turn: Option<Turn>,
-    /// Goes in a row below this area, whatever it connects to.
+    /// Goes in a row below this area when there is no place next to what it connects to.
     pub below: Option<Rect>,
 }
 
@@ -591,7 +591,7 @@ impl Placer {
                 break;
             };
             let w = wants[i];
-            let p = (links > 0 && w.below.is_none())
+            let p = (links > 0)
                 .then(|| self.beside(w))
                 .flatten()
                 .unwrap_or_else(|| self.apart(w, w.below.map(row_below)));

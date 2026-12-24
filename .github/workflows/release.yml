@@ -157,7 +157,7 @@ jobs:
       contents: read
       id-token: write # proves to the Worker that this is a release run
     env:
-      DOWNLOADS: https://kicad-mcp-downloads.davey5506.workers.dev
+      DOWNLOADS: https://kicad.davidkennedy.us
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8

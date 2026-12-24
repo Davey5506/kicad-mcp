@@ -316,7 +316,7 @@ To change the Worker, edit `worker.mjs`, run
 `node --test packaging/downloads/worker.test.mjs` and deploy with
 `npx wrangler deploy` in that folder. The secret part of the link is the
 variable `LINK_KEY` in the Worker's settings at Cloudflare; the link is
-`https://kicad-mcp-downloads.davey5506.workers.dev/<LINK_KEY>/repository.json`.
+`https://kicad.davidkennedy.us/<LINK_KEY>/repository.json`.
 Change `LINK_KEY` to cut off everyone who has the old link.
 
 To move to a new minor version, set it in `pyproject.toml` and `Cargo.toml`, such

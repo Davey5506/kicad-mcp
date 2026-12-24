@@ -132,6 +132,26 @@ fn blocks_have_titles_and_are_joined_by_labels() {
         let label = format!("(label \"{net}\"");
         assert_eq!(text.matches(&label).count(), 2, "{text}");
     }
+    // A later part joins the block that is there, and a position does not undo the others.
+    b.edit(json!({
+        "add": [
+            {"lib_id": "parts:C", "reference": "C2", "block": "INPUT"},
+            {"lib_id": "parts:R", "reference": "R3", "block": "FILTER"},
+            {"lib_id": "parts:R", "reference": "R4", "block": "FILTER", "x_mm": 50.8, "y_mm": 50.8}
+        ],
+        "connect": [
+            {"net": "MID", "pins": ["C2.1", "R3.1"]},
+            {"pins": ["R3.2", "R4.1"], "style": "wire"}
+        ]
+    }))
+    .unwrap();
+    let text = std::fs::read_to_string(b.file("t.kicad_sch")).unwrap();
+    assert_eq!(text.matches("(text \"INPUT\"").count(), 1);
+    assert_eq!(text.matches("(text \"FILTER\"").count(), 1);
+    assert_eq!(
+        b.nets()["/MID"],
+        set(&["R1.2", "R2.1", "C1.1", "C2.1", "R3.1"])
+    );
 }
 
 #[test]

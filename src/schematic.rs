@@ -180,6 +180,19 @@ pub struct SheetFile {
     /// The short diagonals between a bus and a wire, as their two ends.
     pub bus_entries: Vec<(Pt, Pt)>,
     pub bus_aliases: HashMap<String, Vec<String>>,
+    pub texts: Vec<Text>,
+}
+
+/// Free text on a sheet.
+#[derive(Debug, Clone)]
+pub struct Text {
+    pub text: String,
+    pub at: Pt,
+    pub angle: i32,
+    /// -1 right, 0 centred, 1 left justified.
+    pub justify: i32,
+    /// Letter height over the usual 1.27 mm.
+    pub scale: f64,
 }
 
 fn pt(node: &Node) -> Option<Pt> {
@@ -421,6 +434,23 @@ pub fn parse_sheet(text: &str) -> Result<SheetFile, sexpr::ParseError> {
                         })
                         .unwrap_or_default();
                     out.bus_aliases.insert(name.to_string(), members);
+                }
+            }
+            Some("text") => {
+                if let (Some(text), Some(at)) = (item.arg(0), pt(item)) {
+                    let effects = item.child("effects");
+                    let justify = effects.and_then(|e| e.child("justify"));
+                    let has = |k: &str| {
+                        justify.is_some_and(|j| j.as_list().iter().any(|a| a.as_atom() == Some(k)))
+                    };
+                    let size = effects.and_then(|e| e.child("font")?.child("size")?.arg_f64(0));
+                    out.texts.push(Text {
+                        text: text.to_string(),
+                        at,
+                        angle: item.at().map_or(0, |a| a.2.round() as i32),
+                        justify: i32::from(has("left")) - i32::from(has("right")),
+                        scale: size.unwrap_or(1.27) / 1.27,
+                    });
                 }
             }
             Some("junction") => out.junctions.extend(pt(item)),

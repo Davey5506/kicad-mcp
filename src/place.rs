@@ -103,6 +103,7 @@ pub fn captions(body: Rect, pins: &[Pin], reference: &str, value: &str) -> [Capt
 }
 
 /// One unit of a symbol to place.
+#[derive(Clone)]
 pub struct Want<'a> {
     pub lib: &'a LibSymbol,
     pub unit: u32,
@@ -124,6 +125,7 @@ pub struct Net {
 }
 
 /// A symbol with a position, new or already on the sheet.
+#[derive(Clone)]
 pub struct Spot {
     /// Body, pins and texts.
     pub bodies: Vec<Rect>,
@@ -225,6 +227,10 @@ impl Placer {
             page,
             block: false,
         }
+    }
+
+    pub fn into_spots(self) -> Vec<Spot> {
+        self.spots
     }
 
     pub fn block(mut self) -> Placer {
@@ -493,6 +499,7 @@ impl Placer {
             (None, Some(e)) => (e.r + 12 * GRID - size.l, e.t - size.t),
         };
         let mut at = snap(start, STEP);
+        let mut wrapped = false;
         loop {
             let m = p.moved(at);
             let r = bounds(m.bodies.iter().copied())
@@ -502,13 +509,16 @@ impl Placer {
                 .spots
                 .iter()
                 .all(|s| s.bodies.iter().all(|b| !b.hits(r)));
-            if clear && (r.r <= self.page.r || r.width() > self.page.width()) {
+            // At the start of a row there is nothing to gain from another one.
+            let first = std::mem::take(&mut wrapped);
+            if clear && (first || r.r <= self.page.r || r.width() > self.page.width()) {
                 return m;
             }
             at.0 += STEP;
             if at.0 + size.r > self.page.r.max(self.page.l + size.width() + 2 * margin) {
                 at.0 = snap((self.page.l - size.l + margin, 0), STEP).0;
                 // Rows of a block leave room for the power symbols between them.
+                wrapped = true;
                 at.1 += if self.block { 8 } else { 4 } * STEP;
             }
         }
@@ -663,6 +673,27 @@ mod tests {
         p.arrange(&[&chip("U1", 0), &chip("U2", 3)]);
         let gap = gap(p.spots[0].bodies[0], p.spots[1].bodies[0]);
         assert!(gap >= CHIP_AIR * GRID, "{}", gap / GRID);
+    }
+
+    #[test]
+    fn a_part_of_any_width_finds_a_place_in_a_row() {
+        for half in 8..60 {
+            let w = f64::from(half) * 0.635;
+            let wide = lib_symbol(
+                &parse(&format!(
+                    r#"(symbol "W" (symbol "W_0_1" (rectangle (start -{w} -2.54) (end {w} 2.54)))
+                    (symbol "W_1_1" (pin passive line (at 0 -5.08 90) (length 2.54) (name "") (number "1"))))"#
+                ))
+                .unwrap(),
+            );
+            let one = |net| Want {
+                nets: vec![Some(net)],
+                ..want(&wide, [0, 0])
+            };
+            let page = Rect::of((0, 0), (40 * GRID, 40_000 * GRID));
+            let mut p = Placer::new(Vec::new(), vec![Net::default(); 3], page).block();
+            assert_eq!(p.arrange(&[&one(0), &one(1), &one(2)]).len(), 3);
+        }
     }
 
     #[test]

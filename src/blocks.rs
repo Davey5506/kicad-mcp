@@ -24,24 +24,27 @@ pub struct Block {
     pub parts: Vec<usize>,
 }
 
-/// Sorts parts into blocks: by the names given, or else around the chips.
-/// None when the sheet reads better as one drawing.
-pub fn sort(wants: &[Want], names: &[Option<&str>], nets: &[Net]) -> Option<Vec<Block>> {
-    if names.iter().any(Option::is_some) {
-        let mut out: Vec<Block> = Vec::new();
-        for (i, name) in names.iter().enumerate() {
-            let title = name.map(String::from);
-            match out.iter_mut().find(|b| b.title == title) {
-                Some(b) => b.parts.push(i),
-                None => out.push(Block {
-                    title,
-                    parts: vec![i],
-                }),
-            }
-        }
-        return Some(out);
+/// Sorts parts into blocks: by the names given, or else around the chips. Parts without a
+/// name join the named block they connect to. Those marked `loose`, and with names those that
+/// connect to no block, are left out. None when the sheet reads better as one drawing.
+pub fn sort(
+    wants: &[Want],
+    names: &[Option<&str>],
+    loose: &[bool],
+    nets: &[Net],
+) -> Option<Vec<Block>> {
+    let mut titles: Vec<&str> = Vec::new();
+    let mut home: Vec<Option<usize>> = vec![None; wants.len()];
+    for (i, name) in names.iter().enumerate().filter(|(i, _)| !loose[*i]) {
+        let Some(name) = name else { continue };
+        let known = titles.iter().position(|t| t == name);
+        home[i] = Some(known.unwrap_or_else(|| {
+            titles.push(name);
+            titles.len() - 1
+        }));
     }
-    if !wants.iter().any(|w| w.nets.len() >= CHIP) {
+    let named = !titles.is_empty();
+    if !named && !wants.iter().any(|w| w.nets.len() >= CHIP) {
         return None;
     }
     let mut pins: BTreeMap<usize, usize> = BTreeMap::new();
@@ -53,10 +56,9 @@ pub fn sort(wants: &[Want], names: &[Option<&str>], nets: &[Net]) -> Option<Vec<
         own.filter(|n| nets[*n].power.is_none() && pins[n] <= WIDE)
             .collect()
     };
-    let mut home: Vec<Option<usize>> = vec![None; wants.len()];
-    let mut count = 0;
+    let mut count = titles.len();
     for (i, w) in wants.iter().enumerate() {
-        if w.nets.len() >= OWN {
+        if !named && !loose[i] && w.nets.len() >= OWN {
             home[i] = Some(count);
             count += 1;
         }
@@ -64,7 +66,7 @@ pub fn sort(wants: &[Want], names: &[Option<&str>], nets: &[Net]) -> Option<Vec<
     loop {
         // The part with the closest tie to a block joins it. Small nets tie closer.
         let mut best: Option<(usize, usize, usize)> = None;
-        for i in (0..wants.len()).filter(|&i| home[i].is_none()) {
+        for i in (0..wants.len()).filter(|&i| home[i].is_none() && !loose[i]) {
             for n in signals(i) {
                 for j in (0..wants.len()).filter(|&j| wants[j].nets.contains(&Some(n))) {
                     if let Some(h) = home[j] {
@@ -78,8 +80,11 @@ pub fn sort(wants: &[Want], names: &[Option<&str>], nets: &[Net]) -> Option<Vec<
             home[i] = Some(h);
             continue;
         }
+        if named {
+            break;
+        }
         // What is left starts a block of its own.
-        let free = |i: &usize| home[*i].is_none() && !signals(*i).is_empty();
+        let free = |i: &usize| home[*i].is_none() && !loose[*i] && !signals(*i).is_empty();
         let Some(i) = (0..wants.len()).find(free) else {
             break;
         };
@@ -88,14 +93,19 @@ pub fn sort(wants: &[Want], names: &[Option<&str>], nets: &[Net]) -> Option<Vec<
     }
     let mut out: Vec<Block> = (0..=count)
         .map(|h| Block {
-            title: None,
+            title: titles.get(h).map(|t| t.to_string()),
             // The last one takes the parts on supply nets only.
             parts: (0..wants.len())
-                .filter(|&i| home[i].unwrap_or(count) == h)
+                .filter(|&i| {
+                    home[i] == Some(h) || h == count && !named && home[i].is_none() && !loose[i]
+                })
                 .collect(),
         })
         .filter(|b| !b.parts.is_empty())
         .collect();
+    if named {
+        return Some(out);
+    }
     out.sort_by_key(|b| {
         let pins: usize = b.parts.iter().map(|&i| wants[i].nets.len()).sum();
         (home[b.parts[0]].is_none(), std::cmp::Reverse(pins))
@@ -123,8 +133,8 @@ fn draw(block: &Block, wants: &[Want], nets: &[Net], row: i64) -> Drawn {
 }
 
 pub struct Layout {
-    /// In the order of the parts.
-    pub spots: Vec<(Pt, Turn)>,
+    /// In the order of the parts. None for a part in no block.
+    pub spots: Vec<Option<(Pt, Turn)>>,
     pub titles: Vec<(Pt, String)>,
     /// Where the extra area begins.
     pub extra: Option<Pt>,
@@ -195,11 +205,11 @@ pub fn lay_out(
             }
         }
     }
-    let mut spots = vec![((0, 0), Turn::default()); wants.len()];
+    let mut spots = vec![None; wants.len()];
     let mut titles = Vec::new();
     for ((b, d), by) in blocks.iter().zip(drawn).zip(&at) {
         for (&i, (p, turn)) in b.parts.iter().zip(&d.spots) {
-            spots[i] = ((p.0 + by.0, p.1 + by.1), *turn);
+            spots[i] = Some(((p.0 + by.0, p.1 + by.1), *turn));
         }
         if let Some(t) = &b.title {
             titles.push(((d.area.l + by.0, d.area.t + by.1 + GRID), t.clone()));
@@ -296,15 +306,17 @@ mod tests {
             want(&small, "D1", &[9, 0]),
         ];
         let none = [None; 7];
-        let found = sort(&wants, &none, &nets).unwrap();
+        let found = sort(&wants, &none, &[false; 7], &nets).unwrap();
         let parts: Vec<_> = found.iter().map(|b| b.parts.clone()).collect();
         assert_eq!(parts, [vec![1, 3], vec![2, 4], vec![5, 6], vec![0]]);
         // Without a chip it stays one drawing, unless blocks are named.
-        assert!(sort(&wants[2..], &none[2..], &nets).is_none());
+        assert!(sort(&wants[2..], &none[2..], &[false; 5], &nets).is_none());
+        // D1 has no name and joins R3 over net 9. R1 connects to no block, R2 is loose.
         let names = [Some("B"), None, Some("A"), Some("B"), None];
-        let named = sort(&wants[2..], &names, &nets).unwrap();
+        let loose = [false, false, true, false, false];
+        let named = sort(&wants[2..], &names, &loose, &nets).unwrap();
         let parts: Vec<_> = named.iter().map(|b| b.parts.clone()).collect();
-        assert_eq!(parts, [vec![0, 3], vec![1, 4], vec![2]]);
+        assert_eq!(parts, [vec![0, 3, 4]]);
     }
 
     #[test]
@@ -315,7 +327,7 @@ mod tests {
         let wants: Vec<Want> = (0..6).map(|_| want(&chip, "U1", &own)).collect();
         let names: Vec<String> = (0..6).map(|i| format!("BLOCK {i}")).collect();
         let names: Vec<Option<&str>> = names.iter().map(|n| Some(n.as_str())).collect();
-        let blocks = sort(&wants, &names, &nets).unwrap();
+        let blocks = sort(&wants, &names, &[false; 6], &nets).unwrap();
         let small = Rect::of((0, 0), (60 * GRID, 40 * GRID));
         let page = Rect::of((0, 0), (160 * GRID, 100 * GRID));
         let corner = Rect::of((100 * GRID, 60 * GRID), (160 * GRID, 100 * GRID));
@@ -326,6 +338,7 @@ mod tests {
         let boxes: Vec<Rect> = l
             .spots
             .iter()
+            .flatten()
             .map(|(at, turn)| crate::scene::shape_at(&chip, 1, 1, *at, *turn).1)
             .collect();
         for (i, a) in boxes.iter().enumerate() {

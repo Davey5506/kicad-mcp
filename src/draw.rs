@@ -512,9 +512,7 @@ fn match_pins(pins: &[Pin], want: &str) -> Vec<usize> {
 impl<'a> Sheet<'a> {
     fn reread(&mut self) -> Result<(), String> {
         self.file = schematic::parse_sheet(&self.text).map_err(|e| e.to_string())?;
-        let notes = std::mem::take(&mut self.scene.notes);
         self.scene = Scene::read(&self.file, &self.paths[0]);
-        self.scene.notes = notes;
         Ok(())
     }
 
@@ -1050,7 +1048,7 @@ impl<'a> Sheet<'a> {
             let path = groups.iter().find_map(|&g| {
                 let mine = of(g);
                 let from = self.ports(&wires, &|x| mine.contains(&x));
-                // Wires stay inside a block. Labels join blocks.
+                // Wires stay inside a block, unless they are asked for. Labels join blocks.
                 let here: HashSet<Option<usize>> = pins
                     .iter()
                     .filter(|&&p| named.pin(p) == g)
@@ -1058,7 +1056,13 @@ impl<'a> Sheet<'a> {
                     .collect();
                 let near: HashSet<usize> = pins
                     .iter()
-                    .filter(|&&p| here.contains(&self.block_of(p)))
+                    .filter(|&&p| {
+                        let there = self.block_of(p);
+                        matches!(c.look, Look::Wire)
+                            || there.is_none()
+                            || here.contains(&None)
+                            || here.contains(&there)
+                    })
                     .map(|&p| wires.pin(p))
                     .collect();
                 let to = self.ports(&wires, &|x| near.contains(&x) && !mine.contains(&x));
@@ -1556,6 +1560,14 @@ fn page(paper: &str) -> Rect {
     )
 }
 
+/// All of the page inside the border, and the part of it with the title block.
+fn whole_page(paper: &str) -> (Rect, Rect) {
+    let p = page(paper);
+    let b = p.b + to_iu(30.0);
+    let corner = Rect::of((p.r - to_iu(105.0), p.b), (p.r + to_iu(20.0), b));
+    (Rect { b, ..p }, corner)
+}
+
 /// Net id of every pin: (reference, number) -> index into the netlist's nets.
 pub fn nets_by_pin(n: &Netlist) -> HashMap<(String, String), usize> {
     n.nets
@@ -1928,30 +1940,34 @@ fn add_parts(sheet: &mut Sheet, adds: &[Add], connects: &[Connect]) {
     let mut paper = sheet.file.paper.clone();
     let free = adds.iter().all(|a| a.at.is_none());
     let names: Vec<Option<&str>> = adds.iter().map(|a| a.block.as_deref()).collect();
-    let titled = names.iter().any(Option::is_some);
-    let blocks = (free && (empty || titled))
-        .then(|| blocks::sort(&wants, &names, &nets))
+    // A block that is on the sheet already takes new parts next to what they connect to.
+    let drawn = |name: &str| sheet.file.texts.iter().any(|t| t.text == name);
+    let loose: Vec<bool> = adds
+        .iter()
+        .map(|a| a.at.is_some() || a.block.as_deref().is_some_and(drawn))
+        .collect();
+    let bare = s.parts.is_empty() && s.wires.is_empty() && s.sheets.is_empty();
+    let blocks = (free && bare || names.iter().any(Option::is_some))
+        .then(|| blocks::sort(&wants, &names, &loose, &nets))
         .flatten();
     let mut spots = if let Some(blocks) = blocks {
         let mut papers = vec![paper.clone()];
-        if empty {
+        if bare {
             let known = PAPERS.iter().position(|p| p.0 == paper);
             let larger = known.map_or(&[][..], |i| &PAPERS[i + 1..]);
             papers.extend(larger.iter().map(|p| p.0.to_string()));
         }
-        // All of the page inside the border, and the title block.
-        let whole = |paper: &String| {
-            let p = page(paper);
-            let b = p.b + to_iu(30.0);
-            let corner = Rect::of((p.r - to_iu(105.0), p.b), (p.r + to_iu(20.0), b));
-            (Rect { b, ..p }, corner)
-        };
-        let pages: Vec<(Rect, Rect)> = papers.iter().map(whole).collect();
+        let pages: Vec<(Rect, Rect)> = papers.iter().map(|p| whole_page(p)).collect();
+        let fixed: Vec<&Want> = wants.iter().filter(|w| w.at.is_some()).collect();
+        let mut first = Placer::new(existing.clone(), nets.clone(), pages[0].0);
+        first.arrange(&fixed);
+        let taken = first.into_spots();
         // Power flags get a row of their own.
         let supplies = |c: &&Connect| c.flag && matches!(c.look, Look::Power(..));
         let flags = connects.iter().filter(supplies).count() as i64;
         let row = (flags > 0).then_some((flags * 10 * GRID, 8 * GRID));
-        let (k, layout) = blocks::lay_out(&blocks, &wants, &nets, &existing, &pages, row, empty);
+        let (k, layout) =
+            blocks::lay_out(&blocks, &wants, &nets, &taken, &pages, row, empty && free);
         sheet.flags = layout.extra.map(|p| (p.0 + 4 * GRID, p.1 + 4 * GRID));
         if !layout.fits {
             sheet
@@ -1964,6 +1980,10 @@ fn add_parts(sheet: &mut Sheet, adds: &[Add], connects: &[Connect]) {
         }
         for (at, title) in layout.titles {
             sheet.put_note(at, &title);
+            existing.push(Spot {
+                bodies: vec![text_rect(at, &title, RIGHT, false)],
+                pins: Vec::new(),
+            });
         }
         for (n, b) in blocks.iter().enumerate() {
             for &i in &b.parts {
@@ -1971,7 +1991,15 @@ fn add_parts(sheet: &mut Sheet, adds: &[Add], connects: &[Connect]) {
                 sheet.blocks.insert(part, n);
             }
         }
-        layout.spots
+        // The other parts go next to what they connect to.
+        let mut all = wants.clone();
+        for (w, spot) in all.iter_mut().zip(layout.spots) {
+            if let Some((at, turn)) = spot {
+                (w.at, w.turn) = (Some(at), Some(turn));
+            }
+        }
+        let all: Vec<&Want> = all.iter().collect();
+        Placer::new(existing, nets, page(&paper)).arrange(&all)
     } else {
         let all: Vec<&Want> = wants.iter().collect();
         Placer::new(existing, nets, page(&paper)).arrange(&all)
@@ -2030,11 +2058,9 @@ fn add_parts(sheet: &mut Sheet, adds: &[Add], connects: &[Connect]) {
             references,
         }));
     }
-    let p = page(&paper);
-    if out
-        .iter()
-        .any(|&i| !p.grow(to_iu(10.0)).contains(sheet.scene.parts[i].at))
-    {
+    let (whole, corner) = whole_page(&paper);
+    let off = |at: Pt| !whole.grow(to_iu(10.0)).contains(at) || corner.contains(at);
+    if out.iter().any(|&i| off(sheet.scene.parts[i].at)) {
         sheet.warnings.push(format!(
             "Some parts are outside the {paper} page. Move them or choose larger paper in KiCad's page settings."
         ));

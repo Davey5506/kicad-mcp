@@ -913,12 +913,18 @@ impl<'a> Sheet<'a> {
         }
     }
 
-    /// Once a sheet has no parts, the titles of blocks that are drawn anew go away.
+    /// The titles of blocks that are drawn anew go away once no part is left near below them.
     fn drop_titles(&mut self, names: &[Option<&str>]) {
-        let old = |text: &str| names.contains(&Some(text));
-        if self.scene.parts.iter().any(|p| !p.power)
-            || !self.file.texts.iter().any(|t| old(&t.text))
-        {
+        let near = |t: &schematic::Text| {
+            let (x, y) = t.at;
+            let area = Rect::of((x - 5 * GRID, y), (x + 40 * GRID, y + 30 * GRID));
+            let mut parts = self.scene.parts.iter().filter(|p| !p.power);
+            parts.any(|p| p.extent().hits(area))
+        };
+        let texts = self.file.texts.iter();
+        let kept: HashSet<String> = texts.filter(|t| near(t)).map(|t| t.text.clone()).collect();
+        let old = |text: &str| names.contains(&Some(text)) && !kept.contains(text);
+        if !self.file.texts.iter().any(|t| old(&t.text)) {
             return;
         }
         let done = rewrite(&self.text, |_, n| {
@@ -1593,9 +1599,18 @@ fn papers(file: &SheetFile) -> Vec<Paper> {
 /// The title each part stands under: the closest text above it. This is a guess, good
 /// enough to choose where more parts of a block go.
 fn titled_parts(file: &SheetFile, parts: &[Part]) -> Vec<Option<String>> {
+    // A note right under a title belongs to that title.
+    let under = |t: &schematic::Text, u: &schematic::Text| {
+        let (x, y) = (t.at.0 - u.at.0, t.at.1 - u.at.1);
+        y > 0 && y <= 10 * GRID && x.abs() <= 20 * GRID
+    };
+    let texts = file.texts.iter();
+    let heads: Vec<&schematic::Text> = texts
+        .filter(|t| !file.texts.iter().any(|u| under(t, u)))
+        .collect();
     let owner = |p: &Part| {
         let e = p.extent();
-        let above = file.texts.iter().filter(|t| t.at.1 < e.b && t.at.0 < e.r);
+        let above = heads.iter().filter(|t| t.at.1 < e.b && t.at.0 < e.r);
         above
             .filter(|_| !p.power)
             .min_by_key(|t| (e.l - t.at.0).max(0) + (e.t - t.at.1).max(0))
@@ -1928,6 +1943,7 @@ fn add_parts(sheet: &mut Sheet, adds: &[Add], connects: &[Connect]) {
                 at: a.at,
                 turn: a.turn,
                 below: None,
+                row: false,
             }
         })
         .collect();
@@ -2001,8 +2017,28 @@ fn add_parts(sheet: &mut Sheet, adds: &[Add], connects: &[Connect]) {
             homes.insert(name, area);
         }
     }
-    for (w, name) in wants.iter_mut().zip(&names) {
-        w.below = name.and_then(|n| homes.get(n).copied());
+    let signals = |nets: &[Option<usize>]| -> HashSet<usize> {
+        let own = nets.iter().flatten().copied();
+        own.filter(|n| place_nets[*n].power.is_none()).collect()
+    };
+    for (i, name) in names.iter().enumerate() {
+        let Some((name, area)) = name.and_then(|n| Some((n, *homes.get(n)?))) else {
+            continue;
+        };
+        // Next to what it connects to, if that is in its block.
+        let old = s.parts.iter().zip(&owners);
+        let old = old.filter(|(_, o)| o.as_deref() == Some(name));
+        let new = (0..wants.len()).filter(|&j| j != i && names[j] == Some(name));
+        let own: HashSet<usize> = old
+            .flat_map(|(p, _)| signals(&look_net(&p.reference, &p.pins)))
+            .chain(new.flat_map(|j| signals(&wants[j].nets)))
+            .collect();
+        wants[i].row = signals(&wants[i].nets).is_disjoint(&own);
+        wants[i].below = Some(area);
+        // Counted from the end, away from the numbers of new blocks.
+        let number = usize::MAX - homes.keys().position(|k| *k == name).unwrap_or(0);
+        let part = (adds[i].reference.clone(), adds[i].unit);
+        sheet.blocks.insert(part, number);
     }
     let placed: Vec<usize> = (0..adds.len())
         .filter(|&i| given[i] || wants[i].below.is_some())
@@ -2015,10 +2051,6 @@ fn add_parts(sheet: &mut Sheet, adds: &[Add], connects: &[Connect]) {
     }
 
     // Parts without a block that connect to those, also by way of each other, go beside them.
-    let signals = |nets: &[Option<usize>]| -> HashSet<usize> {
-        let own = nets.iter().flatten().copied();
-        own.filter(|n| place_nets[*n].power.is_none()).collect()
-    };
     let old = s.parts.iter();
     let mut seen: HashSet<usize> = old
         .flat_map(|p| signals(&look_net(&p.reference, &p.pins)))
@@ -2123,10 +2155,19 @@ fn add_parts(sheet: &mut Sheet, adds: &[Add], connects: &[Connect]) {
         // A fresh drawing: pick paper that holds it. Centre it there if nothing has a place.
         let b = b.grow(8 * GRID);
         let empty = empty && free;
+        let own = wants.iter().zip(&spots).zip(&given).filter(|(_, g)| !**g);
+        let own: Vec<Rect> = own
+            .map(|((w, (at, turn)), _)| extent(w, *at, *turn))
+            .collect();
         let fits = |p: &Paper| {
+            let (whole, corner) = whole_page(p.1);
             let page = page(p.1);
-            let inside = b.r <= page.r && b.b <= page.b;
-            page.width() >= b.width() && page.height() >= b.height() && (empty || inside)
+            if empty {
+                page.width() >= b.width() && page.height() >= b.height()
+            } else {
+                let inside = |r: &Rect| r.r <= whole.r && r.b <= whole.b && !r.hits(corner);
+                own.iter().all(inside)
+            }
         };
         paper = papers.iter().position(fits).unwrap_or(papers.len() - 1);
         let (c, m) = (page(papers[paper].1).center(), b.center());

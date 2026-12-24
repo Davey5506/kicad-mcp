@@ -195,8 +195,25 @@ fn later_edits_keep_to_the_blocks() {
     b.edit(json!({"add": [{"lib_id": "parts:C", "reference": "C2", "block": "TWO"}]}))
         .unwrap();
     assert_eq!(text().matches("(text \"TWO\"").count(), 1);
+    let at = places(&text());
+    let far = |x: &str, y: &str| (at[x].0 - at[y].0).abs() + (at[x].1 - at[y].1).abs();
+    assert!(far("C2", "R3").min(far("C2", "C1")) < 60.0, "{at:?}");
+    // A part that connects to another block still goes to its own.
+    b.edit(json!({
+        "add": [{"lib_id": "parts:R", "reference": "R5", "block": "TWO"}],
+        "connect": [{"net": "C", "pins": ["R5.1", "R1.1"]}]
+    }))
+    .unwrap();
+    let at = places(&text());
+    let far = |x: &str, y: &str| (at[x].0 - at[y].0).abs() + (at[x].1 - at[y].1).abs();
+    let to = |all: [&str; 2]| {
+        all.map(|y| far("R5", y))
+            .into_iter()
+            .fold(f64::MAX, f64::min)
+    };
+    assert!(to(["C1", "C2"]) < to(["R1", "R2"]), "{at:?}");
     // Drawing everything again leaves one title for each block, and the blocks.
-    b.edit(json!({"remove": ["R1", "R2", "R3", "R4", "C1", "C2"]}))
+    b.edit(json!({"remove": ["R1", "R2", "R3", "R4", "R5", "C1", "C2"]}))
         .unwrap();
     b.edit(first).unwrap();
     for title in ["ONE", "TWO"] {
@@ -215,7 +232,7 @@ fn upright_paper_grows_upright() {
     assert_ne!(text, upright);
     std::fs::write(&file, upright).unwrap();
     // With one position given, the rest of the block still finds room.
-    let mut parts: Vec<Value> = (1..=90)
+    let mut parts: Vec<Value> = (1..=200)
         .map(|i| json!({"lib_id": "parts:R", "reference": format!("R{i}"), "block": "X"}))
         .collect();
     parts[0]["x_mm"] = json!(50.8);
@@ -232,7 +249,7 @@ fn a_sheet_with_only_text_still_gets_larger_paper() {
     let b = Bench::new("note");
     b.edit(json!({"notes": [{"text": "Read me", "x_mm": 30, "y_mm": 30}]}))
         .unwrap();
-    let parts: Vec<Value> = (1..=90)
+    let parts: Vec<Value> = (1..=200)
         .map(|i| json!({"lib_id": "parts:R", "reference": format!("R{i}")}))
         .collect();
     let done = b.edit(json!({"add": parts})).unwrap();

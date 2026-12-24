@@ -302,6 +302,7 @@ mod tests {
             at: None,
             turn: None,
             below: None,
+            row: false,
         }
     }
 

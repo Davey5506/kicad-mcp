@@ -115,6 +115,8 @@ pub struct Want<'a> {
     pub turn: Option<Turn>,
     /// Goes in a row below this area when there is no place next to what it connects to.
     pub below: Option<Rect>,
+    /// Goes in that row even if it connects to parts elsewhere.
+    pub row: bool,
 }
 
 /// A net as placement sees it.
@@ -591,7 +593,7 @@ impl Placer {
                 break;
             };
             let w = wants[i];
-            let p = (links > 0)
+            let p = (links > 0 && !w.row)
                 .then(|| self.beside(w))
                 .flatten()
                 .unwrap_or_else(|| self.apart(w, w.below.map(row_below)));
@@ -637,6 +639,7 @@ mod tests {
             at: None,
             turn: None,
             below: None,
+            row: false,
         }
     }
 
@@ -688,6 +691,7 @@ mod tests {
             at: None,
             turn: None,
             below: None,
+            row: false,
         };
         let page = Rect::of((0, 0), (2_970_000, 2_100_000));
         let mut p = Placer::new(Vec::new(), vec![Net::default(); 9], page);

@@ -145,8 +145,8 @@ fn area(ring: &[Side]) -> f64 {
     twice.abs() / 2.0
 }
 
-/// One side of a part: its outlines, and in how many others each one lies.
-struct Region(Vec<(Vec<Side>, usize)>);
+/// One side of a part: its outlines, each with the numbers of those it lies in.
+struct Region(Vec<(Vec<Side>, Vec<usize>)>);
 
 impl Region {
     fn new(rings: &[Ring], front: bool) -> Region {
@@ -154,17 +154,25 @@ impl Region {
         let rings: Vec<Vec<Side>> = all.map(sides).collect();
         let around = |r: &Vec<Side>| {
             let holds =
-                |o: &&Vec<Side>| area(o) > area(r) + 1e-6 && r.iter().all(|side| within(o, side.0));
-            rings.iter().filter(holds).count()
+                |o: &Vec<Side>| area(o) > area(r) + 1e-6 && r.iter().all(|side| within(o, side.0));
+            (0..rings.len()).filter(|&i| holds(&rings[i])).collect()
         };
-        let depth: Vec<usize> = rings.iter().map(around).collect();
-        Region(rings.into_iter().zip(depth).collect())
+        let outer: Vec<Vec<usize>> = rings.iter().map(around).collect();
+        Region(rings.into_iter().zip(outer).collect())
     }
 
-    /// The innermost outline around a point decides: the first is solid, one in it a hole.
+    /// An outline is solid, one in it is a hole, one in that is solid again. A hole cuts
+    /// only the outlines it lies in.
     fn holds(&self, p: Point) -> bool {
-        let around = self.0.iter().filter(|r| within(&r.0, p));
-        around.map(|r| r.1).max().is_some_and(|d| d % 2 == 0)
+        let around: Vec<usize> = (0..self.0.len())
+            .filter(|&i| within(&self.0[i].0, p))
+            .collect();
+        let depth = |i: usize| self.0[i].1.len();
+        let cut = |i: usize| {
+            let hole = |&j: &usize| self.0[j].1.contains(&i) && depth(j) == depth(i) + 1;
+            around.iter().any(hole)
+        };
+        around.iter().any(|&i| depth(i) % 2 == 0 && !cut(i))
     }
 }
 
@@ -285,6 +293,11 @@ mod tests {
             r#"(fp_circle (center 0 0) (end 9 0) (width 0.05) (fill yes) (layer "F.CrtYd"))"#,
         );
         assert!(near(shared(&solid, &small), 4.0));
+        // A second outline over the hole is solid there.
+        let bar = r#"(fp_rect (start 0 -2) (end 12 2) (width 0.05) (layer "F.CrtYd"))"#;
+        let mut both = ring.clone();
+        both.extend(rings(bar));
+        assert!(near(shared(&both, &small), 2.0));
         // An outline that does not close counts as its box.
         let open = rings(&lines(&T[..7], "F.CrtYd").replacen("(end 10 -10)", "(end 9 -10)", 1));
         assert_eq!(open[0].points.len(), 4);

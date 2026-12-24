@@ -901,17 +901,27 @@ impl<'a> Sheet<'a> {
         self.scene.notes.push(text_rect(at, text, RIGHT, false));
     }
 
-    fn set_paper(&mut self, (name, _, upright): &Paper) {
+    fn set_paper(&mut self, (name, _, upright): &Paper) -> Result<(), String> {
         let upright = if *upright { " portrait" } else { "" };
         let line = format!("(paper {}{upright})", quote(name));
-        if let Ok(t) = rewrite(&self.text, |_, n| {
-            if n.is("paper") {
-                Do::Replace(line.clone())
+        let mut done = false;
+        let named = self.file.paper_named;
+        self.text = rewrite(&self.text, |text, n| {
+            if !done && n.is(if named { "paper" } else { "lib_symbols" }) {
+                done = true;
+                Do::Replace(if named {
+                    line.clone()
+                } else {
+                    format!("{line}\n\t{text}")
+                })
             } else {
                 Do::Keep
             }
-        }) {
-            self.text = t;
+        })?;
+        if done {
+            Ok(())
+        } else {
+            Err("The paper size could not be set, because the file has no place for it.".into())
         }
     }
 
@@ -2215,7 +2225,9 @@ fn add_parts(sheet: &mut Sheet, adds: &[Add], connects: &[Connect]) {
         }
     }
     if paper > 0 {
-        sheet.set_paper(&papers[paper]);
+        if let Err(e) = sheet.set_paper(&papers[paper]) {
+            sheet.warnings.push(e);
+        }
     }
     for (at, title) in titles {
         sheet.put_note(at, &title);
@@ -2880,7 +2892,7 @@ fn draw(mut sheet: Sheet, request: &Value, labels_only: bool) -> Result<(String,
         return Err(fail(errors.join(" ")));
     }
     if let Some(p) = &paper {
-        sheet.set_paper(p);
+        sheet.set_paper(p).map_err(fail)?;
         sheet.paper_asked = true;
         (sheet.file.paper, sheet.file.size) = (p.0.clone(), p.1);
     }
@@ -3007,12 +3019,18 @@ fn draw(mut sheet: Sheet, request: &Value, labels_only: bool) -> Result<(String,
             (to_iu(10.0), to_iu(10.0)),
             (to_iu(w - 10.0), to_iu(h - 10.0)),
         );
-        let off = |e: Rect| e.l < inside.l || e.t < inside.t || e.r > inside.r || e.b > inside.b;
+        let corner = whole_page((w, h)).1;
+        let off = |e: Rect| {
+            let out = e.l < inside.l || e.t < inside.t || e.r > inside.r || e.b > inside.b;
+            out || e.hits(corner)
+        };
+        let shapes = sheet.file.shapes.iter().map(|&p| Rect::at(p));
         let told = sheet.warnings.iter().any(|w| w.contains("outside the"));
-        if !told && sheet.scene.extent().is_some_and(off) {
-            sheet
-                .warnings
-                .push("Part of the drawing is outside the border of the new paper.".into());
+        if !told && sheet.scene.boxes().chain(shapes).any(off) {
+            sheet.warnings.push(
+                "Part of the drawing is outside the border of the new paper or under its title block."
+                    .into(),
+            );
         }
     }
     let ids = nets_by_pin(&after);

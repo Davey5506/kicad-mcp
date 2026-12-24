@@ -239,6 +239,24 @@ fn the_paper_can_be_changed() {
     );
     let small = b.edit(json!({"paper": "A5"})).unwrap();
     assert_eq!(small["paper"], "A5");
+    // A file that names no paper gets a line for it.
+    let file = b.file("t.kicad_sch");
+    let bare = before.replace("(paper \"A4\")", "");
+    std::fs::write(&file, &bare).unwrap();
+    assert_eq!(b.edit(json!({"paper": "A3"})).unwrap()["paper"], "A3");
+    // A frame in the corner of A3 is off A4, and a note can be under the title block.
+    let framed = before.replace(
+        "(sheet_instances",
+        "(rectangle (start 350 230) (end 360 240)) (sheet_instances",
+    );
+    std::fs::write(&file, framed).unwrap();
+    let told = |v: Value| v["warnings"].as_array().unwrap().len();
+    assert_eq!(told(b.edit(json!({"paper": "A3"})).unwrap()), 0);
+    assert_eq!(told(b.edit(json!({"paper": "A4"})).unwrap()), 1);
+    std::fs::write(&file, &before).unwrap();
+    b.edit(json!({"notes": [{"text": "x", "x_mm": 230, "y_mm": 180}], "paper": "A3"}))
+        .unwrap();
+    assert_eq!(told(b.edit(json!({"paper": "A4"})).unwrap()), 1);
     for bad in ["A9", "A4 sideways", "A4 portrait x"] {
         assert!(b.edit(json!({"paper": bad})).unwrap_err().contains(bad));
     }

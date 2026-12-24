@@ -8,3 +8,4 @@ keep_vars = true
 
 [[kv_namespaces]]
 binding = "FILES"
+id = "87db4a27bba64ce68f22033a9d0b2273"

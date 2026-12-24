@@ -313,6 +313,7 @@ src/                 Rust core and its PyO3 bindings (lib.rs)
   symlib.rs          symbol libraries: tables, search, loading
   scene.rs           where everything on a sheet is, and what touches what
   place.rs, route.rs positions for new parts, paths for wires
+  blocks.rs          which parts form a block and where each block goes
   draw.rs            plans schematic edits and checks the nets afterwards
   schfile.rs         new projects, safe saving, undo, open-file lock
   schtools.rs        what the schematic tools do, on top of the files above

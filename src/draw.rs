@@ -1598,15 +1598,17 @@ fn papers(file: &SheetFile) -> Vec<Paper> {
 
 /// The title each part stands under: the closest text above it. This is a guess, good
 /// enough to choose where more parts of a block go.
-fn titled_parts(file: &SheetFile, parts: &[Part]) -> Vec<Option<String>> {
-    // A note right under a title belongs to that title.
+fn titled_parts(file: &SheetFile, parts: &[Part], names: &[Option<&str>]) -> Vec<Option<String>> {
+    // A note right under a title belongs to that title, unless it is known as a title.
     let under = |t: &schematic::Text, u: &schematic::Text| {
         let (x, y) = (t.at.0 - u.at.0, t.at.1 - u.at.1);
         y > 0 && y <= 10 * GRID && x.abs() <= 20 * GRID
     };
     let texts = file.texts.iter();
     let heads: Vec<&schematic::Text> = texts
-        .filter(|t| !file.texts.iter().any(|u| under(t, u)))
+        .filter(|t| {
+            names.contains(&Some(t.text.as_str())) || !file.texts.iter().any(|u| under(t, u))
+        })
         .collect();
     let owner = |p: &Part| {
         let e = p.extent();
@@ -2004,7 +2006,7 @@ fn add_parts(sheet: &mut Sheet, adds: &[Add], connects: &[Connect]) {
         pins.iter().fold(body, |r, p| r.with(p.at))
     };
     let mut homes: BTreeMap<&str, Rect> = BTreeMap::new();
-    let owners = titled_parts(&sheet.file, &s.parts);
+    let owners = titled_parts(&sheet.file, &s.parts, &names);
     for name in names.iter().copied().flatten() {
         let titles = sheet.file.texts.iter().filter(|t| t.text == name);
         let titles: Vec<Rect> = titles.map(note_rect).collect();

@@ -475,7 +475,7 @@ const UPDATE_FIXES: [&str; 7] = [
 ];
 
 /// References for a sentence, cut when there are many.
-fn names<S: AsRef<str>>(list: &[S]) -> String {
+pub(crate) fn names<S: AsRef<str>>(list: &[S]) -> String {
     const SHOWN: usize = 15;
     let shown: Vec<&str> = list.iter().take(SHOWN).map(AsRef::as_ref).collect();
     match list.len().saturating_sub(SHOWN) {

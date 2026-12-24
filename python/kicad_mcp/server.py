@@ -45,6 +45,8 @@ KiCad. Use dry_run=true to show the user a plan and its warnings before a large
 change. Edits are not saved until `save_board` is called; ask the user first.
 `add_zone` pours copper such as a ground plane over the whole board unless points
 are given; look at `list_zones` first and change a zone that is already there.
+`set_board_outline` draws the board's edge. `get_design_rules` gives the track widths,
+via sizes and clearances to route with; changing the rules is up to the user in Board Setup.
 After a schematic change, `update_board_from_schematic` shows what the board lacks
 and opens KiCad's update dialog, where the user confirms it.
 After edits, `run_drc` checks the board with KiCad's own rules. `run_erc` checks
@@ -80,6 +82,9 @@ CHECK_TIMEOUT_S = 900
 ZONE_SETTINGS = {
     "zone", "net", "layers", "points", "clearance_mm", "min_thickness_mm", "thermal_gap_mm",
     "thermal_width_mm", "pads", "priority", "name",
+}  # fmt: skip
+OUTLINE_SETTINGS = {
+    "width_mm", "height_mm", "x_mm", "y_mm", "points", "corner_radius_mm", "replace",
 }  # fmt: skip
 PICTURE_WIDTH = 1500
 
@@ -425,7 +430,48 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
         net: only zones on this net. limit: most rows to return."""
         return json.loads(cache.get().list_zones(net, area, max(1, limit)))
 
-    async def zone_edit(kind: str, settings: dict[str, Any], dry_run: bool) -> dict[str, Any]:
+    @server.tool(title="Design rules", annotations=READ_ONLY)
+    def get_design_rules(
+        nets: list[str] | None = None, filter: str = "", limit: int = 50
+    ) -> dict[str, Any]:
+        """Show the project's design rules: the board's minimums, net classes, which nets get which
+        class, custom rules and checks that are switched off. A minimum that is not listed is zero;
+        KiCad uses the larger of a minimum and the class value. Look here for track width, via size
+        and clearance before routing. nets: also show the class and values KiCad applies to these
+        nets, such as ["GND", "/USB_DP"]; custom rules can still override them. filter: text to match
+        in class, net or rule names. limit: most rows in each list."""
+        live = None
+        if nets:
+            try:
+                live = json.dumps(link.net_classes(nets))
+            except Exception:
+                live = None  # the core says that KiCad did not answer
+        return json.loads(cache.get().design_rules(nets or [], live, filter, max(1, limit)))
+
+    @server.tool(title="Set board outline", annotations=DELETE)
+    async def set_board_outline(
+        width_mm: float | None = None,
+        height_mm: float | None = None,
+        x_mm: float | None = None,
+        y_mm: float | None = None,
+        points: list[tuple[float, float]] | None = None,
+        corner_radius_mm: float = 0,
+        replace: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Draw the board outline on Edge.Cuts: a rectangle, or any straight-sided shape from points
+        as [x_mm, y_mm]. x_mm and y_mm: the rectangle's top left corner, by default that of the
+        present outline. corner_radius_mm rounds every corner. replace: needed when there is an
+        outline; only the outer shape is replaced, cut-outs inside it stay. Warns about parts and
+        copper outside it or closer to the edge than the design rules allow. Use dry_run=true first
+        when parts are placed. Refills the zones."""
+        settings = {k: v for k, v in locals().items() if k in OUTLINE_SETTINGS}
+        return await zone_edit("outline", settings, dry_run, "outline")
+
+    async def zone_edit(
+        kind: str, settings: dict[str, Any], dry_run: bool, what: str = "zone"
+    ) -> dict[str, Any]:
+        """An edit that changes how the zones fill, with the refill after it."""
         request = {"kind": kind, **{k: v for k, v in settings.items() if v is not None}}
         result = await asyncio.to_thread(edit, request, dry_run)
         if dry_run:
@@ -433,7 +479,7 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
         try:
             await asyncio.to_thread(link.refill_zones)
         except Exception as exc:
-            result["warnings"].append(f"The zone is changed, but KiCad could not refill the zones: {exc}")
+            result["warnings"].append(f"The {what} is changed, but KiCad could not refill the zones: {exc}")
         await asyncio.to_thread(_try_load, cache)
         result["undo"] = "Ctrl+Z in KiCad. The refill may be an undo step of its own."
         return result

@@ -130,7 +130,7 @@ def test_apply_ops_uses_kipy_types():
     from kipy.proto.board.board_types_pb2 import BoardLayer
 
     fp = _footprint("u1")
-    board = FakeBoard({"u1": fp})
+    board = FakeBoard({"u1": fp, "t1": _footprint("t1")})
     done = apply_ops(
         board,
         [
@@ -146,9 +146,30 @@ def test_apply_ops_uses_kipy_types():
     assert board.calls == [
         ("get", ["u1"]),
         ("update", 1),
+        ("get", ["t1"]),
         ("remove", ["t1"]),  # before the new copper, so a replaced track never overlaps
         ("create", ["Track", "Via"]),
     ]
+
+
+def test_apply_ops_stops_when_an_item_to_delete_is_gone():
+    board = FakeBoard({})
+    with pytest.raises(RuntimeError, match="no longer on the board"):
+        apply_ops(board, [{"op": "delete", "uuids": ["x"]}])
+    assert board.calls == [("get", ["x"])]
+
+
+def test_apply_ops_deletes_without_the_check_on_kicad_9():
+    from kipy.errors import ApiError
+    from kipy.proto.common.envelope_pb2 import ApiStatusCode
+
+    board = FakeBoard({})
+
+    def unsupported(ids):
+        raise ApiError("no handler", code=ApiStatusCode.AS_UNHANDLED)
+
+    board.get_items_by_id = unsupported
+    assert apply_ops(board, [{"op": "delete", "uuids": ["x"]}]) == {"deleted": 1}
 
 
 def test_apply_ops_stops_when_a_part_is_gone():
@@ -650,3 +671,67 @@ def test_open_board_update_takes_a_timeout_for_an_open_dialog():
         run(RunActionStatus.RAS_INVALID)
     with pytest.raises(NoReply):
         run(NoReply("Failed to connect to KiCad: Connection refused"))
+
+
+def test_apply_ops_draws_the_outline():
+    from kipy.proto.board.board_types_pb2 import BoardLayer
+
+    board = FakeBoard({})
+    made = []
+    board.create_items = made.extend
+    ops = [
+        {"op": "edge", "shape": "rect", "points": [[0, 0], [9, 5]], "width_nm": 50_000},
+        {"op": "edge", "shape": "line", "points": [[0, 0], [9, 0]], "width_nm": 50_000},
+        {"op": "edge", "shape": "arc", "points": [[0, 0], [1, 2], [3, 3]], "width_nm": 50_000},
+    ]
+    assert apply_ops(board, ops) == {"outline": 3}
+    rect, line, arc = (m.proto for m in made)
+    assert (rect.shape.rectangle.bottom_right.x_nm, rect.shape.rectangle.bottom_right.y_nm) == (9, 5)
+    assert (line.shape.segment.end.x_nm, arc.shape.arc.mid.y_nm) == (9, 2)
+    for p in (rect, line, arc):
+        assert BoardLayer.Name(p.layer) == "BL_Edge_Cuts"
+        assert p.shape.attributes.stroke.width.value_nm == 50_000
+
+
+def test_set_board_outline_replaces_warns_and_refills():
+    link = EditLink()
+    refills = []
+    link.refill_zones = lambda: refills.append(1)
+    server = create_server(link, preload=False)
+    with pytest.raises(ToolError, match="replace=true"):
+        call(server, "set_board_outline", width_mm=30, height_mm=20)
+    plan = call(server, "set_board_outline", width_mm=12, height_mm=20, replace=True, dry_run=True)
+    assert plan["applied"] is False and link.applied == [] and refills == []
+    assert "R3" in " ".join(plan["warnings"])
+    out = call(server, "set_board_outline", width_mm=30, height_mm=20, replace=True, corner_radius_mm=2)
+    (ops, _), = link.applied
+    assert [op["op"] for op in ops] == ["delete"] + ["edge"] * 8
+    assert out["applied"] is True and refills == [1]
+
+
+def test_design_rules_come_from_the_project_and_kicad(tmp_path):
+    link, _, project, _ = board_server(tmp_path)
+    pro = {
+        "board": {"design_settings": {"rules": {"min_track_width": 0.15, "min_copper_edge_clearance": 7}}},
+        "net_settings": {"classes": [{"name": "Default", "clearance": 0.2, "track_width": 0.25}]},
+    }
+    (project / "divider.kicad_pro").write_text(json.dumps(pro))
+    (project / "divider.kicad_dru").write_text('(version 1)\n(rule "wide" (constraint track_width (min 1mm)))')
+    link.net_classes = lambda nets: {"GND": {"class": "Default", "clearance_nm": 200_000}}
+    server = create_server(link, preload=False)
+    out = call(server, "get_design_rules", nets=["GND", "NOPE"])
+    assert out["minimums"] == {"copper_edge_clearance_mm": 7, "track_width_mm": 0.15}
+    assert rows(out["net_classes"])[0]["track_width_mm"] == 0.25
+    assert rows(out["custom_rules"])[0]["constraints"] == "track_width min 1mm"
+    assert rows(out["nets"]) == [{"net": "GND", "class": "Default", "clearance_mm": 0.2}]
+    assert "NOPE" in " ".join(out["notes"])
+
+    def down(nets):
+        raise ConnectionError("no")
+
+    link.net_classes = down
+    out = call(server, "get_design_rules", nets=["GND"])
+    assert out["nets"]["total"] == 0 and "did not answer" in " ".join(out["notes"])
+    # The outline check uses the project's own edge rule.
+    plan = call(server, "set_board_outline", width_mm=25, height_mm=15, replace=True, dry_run=True)
+    assert "7 mm rule" in " ".join(plan["warnings"])

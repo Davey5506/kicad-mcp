@@ -43,6 +43,7 @@ pub struct Inputs {
 
 pub struct Loaded {
     pub design: Design,
+    pub project_file: Option<PathBuf>,
     pub schematic_file: Option<PathBuf>,
     pub board_file: Option<PathBuf>,
     pub board_source: BoardSource,
@@ -210,6 +211,7 @@ pub fn load(inputs: &Inputs) -> Loaded {
 
     Loaded {
         design: design::build(netlist, board),
+        project_file: locate(inputs, "kicad_pro"),
         schematic_file,
         board_file,
         board_source,

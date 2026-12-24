@@ -12,10 +12,12 @@ pub mod draw;
 pub mod edit;
 pub mod install;
 pub mod netlist;
+pub mod outline;
 pub mod place;
 pub mod project;
 pub mod route;
 pub mod router;
+pub mod rules;
 pub mod scene;
 pub mod schematic;
 pub mod schfile;
@@ -151,10 +153,37 @@ impl PyDesign {
         zone::list(&self.loaded.design.board, net, &select).to_string()
     }
 
+    /// The project's design rules. `live` is what KiCad says about `nets`, as JSON.
+    #[pyo3(signature = (nets = Vec::new(), live = None, filter = "", limit = 50))]
+    fn design_rules(
+        &self,
+        nets: Vec<String>,
+        live: Option<&str>,
+        filter: &str,
+        limit: usize,
+    ) -> String {
+        let live = live.and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok());
+        let select = Select::new(filter, None, limit);
+        rules::Rules::load(self.loaded.project_file.as_deref())
+            .view(&nets, live.as_ref(), &select)
+            .to_string()
+    }
+
     /// Plans an edit against the board this design was read from. Takes and
     /// returns JSON; see `edit::plan`.
     fn plan_edit(&self, request: &str) -> String {
         match serde_json::from_str::<serde_json::Value>(request) {
+            Ok(r) if r["kind"] == "outline" => {
+                let rules = rules::Rules::load(self.loaded.project_file.as_deref());
+                outline::plan(
+                    &self.loaded.design.board,
+                    &rules,
+                    self.loaded.board_source == project::BoardSource::Live,
+                    &r,
+                )
+                    .to_json()
+                    .to_string()
+            }
             Ok(r) => edit::plan(&self.loaded.design.board, &r).to_json().to_string(),
             Err(e) => serde_json::json!({"ok": false, "errors": [format!("Bad request: {e}")], "ops": [], "warnings": []}).to_string(),
         }

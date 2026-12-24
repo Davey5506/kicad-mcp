@@ -94,6 +94,13 @@ impl Plan {
                     layers(op),
                     op["points"].as_array().map_or(0, Vec::len)
                 ),
+                Some("edge") => {
+                    let points = op["points"].as_array().into_iter().flatten();
+                    let points: Vec<String> = points
+                        .map(|p| format!("{}, {}", mm(&p[0]), mm(&p[1])))
+                        .collect();
+                    format!("{} {}", s(op, "shape").unwrap_or("?"), points.join(" to "))
+                }
                 Some("edit_zone") => format!("change {name}"),
                 other => other.unwrap_or("?").to_string(),
             }

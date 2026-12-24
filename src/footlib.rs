@@ -243,13 +243,50 @@ const PAD_COLUMNS: [&str; 10] = [
     "layers",
 ];
 
+/// Whether another pad with the same number surrounds a pad's hole with copper,
+/// as the exposed pad of a chip does with its thermal vias.
+fn covered(pad: &Pad, all: &[Pad]) -> bool {
+    all.iter().any(|b| {
+        let (sin, cos) = b.at.2.to_radians().sin_cos();
+        let (dx, dy) = (pad.at.0 - b.at.0, pad.at.1 - b.at.1);
+        let (x, y) = (cos * dx - sin * dy, sin * dx + cos * dy);
+        b.hole.is_none()
+            && b.name == pad.name
+            && b.layers.iter().any(|l| l.ends_with(".Cu"))
+            && x.abs() + pad.size.0 / 2.0 <= b.size.0 / 2.0 + SAME_MM
+            && y.abs() + pad.size.1 / 2.0 <= b.size.1 / 2.0 + SAME_MM
+    })
+}
+
 fn pads(node: &Node) -> Vec<Pad> {
     node.children("pad").map(Pad::read).collect()
 }
 
 /// What the project's rules say about a footprint's holes.
 fn hole_notes(pads: &[Pad], rules: &Rules) -> Vec<String> {
-    let mut notes = Vec::new();
+    let mut notes = rules.problems.clone();
+    if pads.iter().all(|p| p.hole.is_none()) {
+        return Vec::new();
+    }
+    if rules.has_custom(&["hole_size", "hole_to_hole", "annular_width"]) {
+        notes.push("The project has custom rules for holes, which are not checked here.".into());
+    }
+    if let Some(min) = rules.minimum("min_via_annular_width") {
+        let thin = |p: &&Pad| {
+            let ring = p.hole.map(|h| (p.size.0 - h.0).min(p.size.1 - h.1) / 2.0);
+            p.kind == "thru_hole"
+                && !p.special
+                && ring.is_some_and(|r| r < min - SAME_MM)
+                && !covered(p, pads)
+        };
+        let thin = pads.iter().filter(thin).count();
+        if thin > 0 {
+            notes.push(format!(
+                "{thin} holes have a copper ring narrower than the project's {} mm minimum.",
+                num(min)
+            ));
+        }
+    }
     if let Some(min) = rules.minimum("min_through_hole_diameter") {
         let small = pads.iter().filter_map(|p| p.hole);
         let small = small.filter(|h| h.0.min(h.1) < min - SAME_MM).count();
@@ -357,7 +394,9 @@ fn change(text: &str, name: &str, changes: &[Value]) -> Result<(String, Vec<Stri
         let mut pad = old.clone();
         let parts = item_spans(text, span.start).map_err(bad)?;
         for (c, count) in changes.iter().zip(&mut counts) {
-            if !picks(c, &old) {
+            // A new hole is for pads that have one: the size given with it must not
+            // reach a surface pad with the same number.
+            if !picks(c, &old) || (f(c, "new_hole_mm").is_some() && old.hole.is_none()) {
                 continue;
             }
             let mut hit = false;
@@ -368,7 +407,17 @@ fn change(text: &str, name: &str, changes: &[Value]) -> Result<(String, Vec<Stri
                         old.name
                     ));
                 }
+                if old.special && old.kind == "thru_hole" && d > h.0 + SAME_MM {
+                    return Err(format!(
+                        "Pad {} has a free shape or a different shape per layer, so a larger hole cannot be checked against its copper. Use KiCad's footprint editor.",
+                        old.name
+                    ));
+                }
                 pad.hole = Some((d, d));
+                // The size of a bare hole is the hole itself.
+                if old.kind == "np_thru_hole" && !old.special && old.size == h {
+                    pad.size = (d, d);
+                }
                 hit = true;
             }
             if let Some(size) = c["new_size_mm"].as_array() {
@@ -462,11 +511,18 @@ fn own_library(libs: &Libraries, project: &Path, name: &str) -> Result<Own, Stri
     };
     let node =
         sexpr::parse(&text).map_err(|e| format!("Could not read {}: {e}", table.display()))?;
-    let listed = node.children("lib").any(|l| l.value("name") == Some(name));
-    let dir = project.join(format!("{name}.pretty"));
-    if listed {
-        let path = libs.list.iter().find(|l| l.name == name).map(|l| &l.path);
-        let path = path.cloned().unwrap_or(dir);
+    let row = node.children("lib").find(|l| l.value("name") == Some(name));
+    if let Some(row) = row {
+        if row.child("disabled").is_some() {
+            return Err(format!(
+                "Library {name} is switched off in the project's library table. Give another library name."
+            ));
+        }
+        let uri = row.value("uri").unwrap_or("");
+        let path = match uri.strip_prefix("${KIPRJMOD}") {
+            Some(rest) => project.join(rest.trim_start_matches(['/', '\\'])),
+            None => PathBuf::from(uri),
+        };
         let inside = path.starts_with(project)
             && !path.components().any(|c| c == Component::ParentDir)
             && path.extension().is_some_and(|e| e == "pretty");
@@ -481,6 +537,13 @@ fn own_library(libs: &Libraries, project: &Path, name: &str) -> Result<Own, Stri
             table: None,
         });
     }
+    // The project's table comes first, so the new library would hide the other one.
+    if libs.list.iter().any(|l| l.name == name) || libs.missing.iter().any(|m| m == name) {
+        return Err(format!(
+            "KiCad already has a library {name} outside this project. Give another library name."
+        ));
+    }
+    let dir = project.join(format!("{name}.pretty"));
     let open = text.find('(').ok_or("The library table is empty.")?;
     let last = item_spans(&text, open)
         .map_err(|e| e.to_string())?
@@ -555,10 +618,11 @@ pub fn copy(
     if !dry_run {
         std::fs::create_dir_all(&own.dir)
             .map_err(|e| format!("Could not create {}: {e}", own.dir.display()))?;
-        write(&to, &new)?;
+        // The table first: if it cannot be written, the same call works later.
         if let Some((path, text)) = &own.table {
             write(path, text)?;
         }
+        write(&to, &new)?;
     }
     let mut next = Vec::new();
     if own.table.is_some() {
@@ -756,5 +820,92 @@ mod tests {
                        "update": [{"footprint": ""}, {"footprint": "X:Y"}, {"value": "1"}]});
         assert_eq!(unknown(&libs, &r).len(), 2);
         assert!(unknown(&Libraries::default(), &r).is_empty());
+    }
+    fn rules_from(name: &str, pro: &str, dru: &str) -> (Temp, Rules) {
+        let d = std::env::temp_dir().join(format!("kicad-footrules-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.kicad_pro"), pro).unwrap();
+        std::fs::write(d.join("a.kicad_dru"), dru).unwrap();
+        let r = Rules::load(Some(&d.join("a.kicad_pro")));
+        (Temp(d), r)
+    }
+
+    #[test]
+    fn notes_say_which_hole_rules_are_broken() {
+        let p = |text: &str| pads(&sexpr::parse(text).unwrap());
+        let via = |hole: f64| {
+            p(&format!(
+                r#"(footprint "X" (pad "9" thru_hole circle (at 0 0) (size 0.6 0.6) (drill {hole}) (layers "*.Cu")))"#
+            ))
+        };
+        // KiCad's own minimums count when the project sets none.
+        let (_t, none) = rules_from("none", "{}", "");
+        assert!(hole_notes(&via(0.2), &none)[0].contains("0.3 mm minimum"));
+        assert!(hole_notes(&via(0.3), &none).is_empty());
+        assert!(hole_notes(&via(0.5), &none)[0].contains("ring narrower"));
+        // An exposed pad around the hole is copper too.
+        let mut covered = via(0.5);
+        covered.extend(p(
+            r#"(footprint "X" (pad "9" smd rect (at 0 0) (size 3 3) (layers "F.Cu")))"#,
+        ));
+        assert!(hole_notes(&covered, &none).is_empty());
+        let dru = "(rule \"jlc\" (constraint hole_size (min 0.3mm)))";
+        let (_t, custom) = rules_from("custom", "{}", dru);
+        assert!(hole_notes(&via(0.3), &custom)[0].contains("custom rules"));
+        let (_t, broken) = rules_from("broken", "{", "");
+        assert!(hole_notes(&via(0.3), &broken)[0].contains("Could not read"));
+    }
+
+    #[test]
+    fn a_new_hole_leaves_surface_pads_alone_and_bare_holes_bare() {
+        let text = r#"(footprint "X"
+            (pad "9" thru_hole circle (at 0 0) (size 0.5 0.5) (drill 0.2) (layers "*.Cu"))
+            (pad "9" smd rect (at 0 0) (size 3 3) (layers "F.Cu"))
+            (pad "" np_thru_hole circle (at 9 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu" "*.Mask"))
+            (pad "P" thru_hole custom (at 5 0) (size 0.6 0.6) (drill 0.3) (layers "*.Cu")))"#;
+        let both = json!({"pads": ["9"], "new_hole_mm": 0.3, "new_size_mm": [0.6, 0.6]});
+        let (new, done) = change(text, "X", &[both]).unwrap();
+        let p = pads(&sexpr::parse(&new).unwrap());
+        assert_eq!((p[0].size, p[1].size), ((0.6, 0.6), (3.0, 3.0)));
+        assert!(done[0].starts_with("1 pads"));
+        let (new, _) = change(text, "X", &[json!({"hole_mm": 3.2, "new_hole_mm": 2.7})]).unwrap();
+        let p = pads(&sexpr::parse(&new).unwrap());
+        assert_eq!((p[2].size, p[2].hole), ((2.7, 2.7), Some((2.7, 2.7))));
+        let e = change(text, "X", &[json!({"pads": ["P"], "new_hole_mm": 1})]).unwrap_err();
+        assert!(e.contains("free shape"), "{e}");
+    }
+
+    #[test]
+    fn follows_the_project_table_and_never_hides_a_library() {
+        let (_t, libs, project) = setup("table");
+        let ask = |library: &str| {
+            let r = json!({"source": "RF:MOD", "library": library});
+            copy(&libs, &Rules::default(), &project, "board", &r, false)
+        };
+        assert!(ask("RF").unwrap_err().contains("already has a library RF"));
+        let table = r#"(fp_lib_table
+            (lib (name "deep")(type "KiCad")(uri "${KIPRJMOD}/lib/deep.pretty"))
+            (lib (name "off")(type "KiCad")(uri "${KIPRJMOD}/off.pretty")(disabled))
+            (lib (name "up")(type "KiCad")(uri "${KIPRJMOD}/../up.pretty")))"#;
+        std::fs::write(project.join("fp-lib-table"), table).unwrap();
+        ask("deep").unwrap();
+        assert!(project.join("lib/deep.pretty/MOD.kicad_mod").is_file());
+        assert!(ask("off").unwrap_err().contains("switched off"));
+        assert!(ask("up")
+            .unwrap_err()
+            .contains("not a folder of this project"));
+    }
+
+    #[test]
+    fn a_table_that_cannot_be_written_leaves_no_footprint() {
+        let (_t, libs, project) = setup("locked");
+        // A folder in the way of the temporary file makes the write fail.
+        let block = project.join("fp-lib-table.mcp-tmp");
+        std::fs::create_dir_all(&block).unwrap();
+        let r = json!({"source": "RF:MOD"});
+        let ask = || copy(&libs, &Rules::default(), &project, "board", &r, false);
+        assert!(ask().is_err());
+        std::fs::remove_dir(&block).unwrap();
+        assert!(ask().is_ok());
     }
 }

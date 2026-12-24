@@ -45,9 +45,7 @@ impl Context {
     }
 
     fn rules(&self) -> Rules {
-        project::locate(&self.inputs, "kicad_pro")
-            .map(|p| Rules::load(Some(&p)))
-            .unwrap_or_default()
+        Rules::load(project::locate(&self.inputs, "kicad_pro").as_deref())
     }
 
     pub fn search_footprints(&self, query: &str, limit: usize) -> Value {

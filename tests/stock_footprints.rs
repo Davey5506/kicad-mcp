@@ -73,7 +73,8 @@ fn stock_footprints_copy_with_only_the_holes_changed() {
                     assert_eq!(new.lines().count(), text.lines().count(), "{id}");
                     for (a, b) in text.lines().zip(new.lines()).filter(|(a, b)| a != b) {
                         let named = a.starts_with("(footprint") || a.starts_with("(module");
-                        let drilled = b.contains("(drill 0.0123");
+                        // A bare hole's size follows its drill.
+                        let drilled = b.contains("(drill 0.0123") || b.contains("(size 0.0123");
                         assert!(named || drilled, "{id}: {a} became {b}");
                     }
                 }

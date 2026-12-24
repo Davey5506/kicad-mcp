@@ -156,6 +156,20 @@ def _edge(op: dict[str, Any]) -> Any:
     return item
 
 
+def _turn_exactly() -> None:
+    """Replaces kipy's point rotation, which cuts off decimals. Points then end up 1 nm off,
+    and KiCad 10.0.9 reports the footprint as different from its library copy."""
+    from kipy.geometry import Vector2
+
+    from kicad_mcp import _core
+
+    def rotate(self: Any, angle: Any, center: Any) -> Any:
+        self.x, self.y = _core.turn_nm(self.x, self.y, center.x, center.y, angle.degrees)
+        return self
+
+    Vector2.rotate = rotate
+
+
 def _flip(board: Any, fp: Any, op: dict[str, Any]) -> Any:
     """Flips a footprint and returns it as KiCad has it now. Do not go on with `fp`: kipy
     keeps its old pads and graphics, and the next update would write them back."""
@@ -193,6 +207,7 @@ def apply_ops(board: Any, ops: list[dict[str, Any]]) -> dict[str, int]:
     from kipy.geometry import Angle, Vector2
     from kipy.proto.common.types import KIID
 
+    _turn_exactly()
     done = {"moved": 0, "flipped": 0, "tracks": 0, "vias": 0, "zones": 0, "outline": 0, "deleted": 0, "locked": 0}
     by_id = {
         op["uuid"]: op for op in ops if op["op"] in ("move", "lock", "edit_zone")

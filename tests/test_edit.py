@@ -145,6 +145,21 @@ def _footprint(uuid):
     return fp
 
 
+@pytest.mark.parametrize(("turn", "end"), [(180.0, (-237_258, -522_500)), (270.0, (-522_500, 237_258))])
+def test_turned_footprints_keep_exact_points(turn, end):
+    from kipy.board_types import BoardSegment
+    from kipy.geometry import Vector2
+
+    fp = _footprint("u1")
+    line = BoardSegment()
+    line.start, line.end = Vector2.from_xy(0, 0), Vector2.from_xy(237_258, 522_500)
+    fp.definition.add_item(line)
+    op = {"op": "move", "uuid": "u1", "x_nm": 1_000_000, "y_nm": 2_000_000, "rotation_deg": turn, "flip": False}
+    apply_ops(FakeBoard({"u1": fp}), [op])
+    (line,) = fp.definition.shapes
+    assert (line.end.x - 1_000_000, line.end.y - 2_000_000) == end
+
+
 def test_apply_ops_uses_kipy_types():
     from kipy.proto.board.board_types_pb2 import BoardLayer
 

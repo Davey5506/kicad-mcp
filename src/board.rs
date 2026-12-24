@@ -78,6 +78,26 @@ pub fn place(origin: (f64, f64), rotation_deg: f64, local: (f64, f64)) -> (f64, 
     (origin.0 + x * c + y * s, origin.1 - x * s + y * c)
 }
 
+/// Turns a point in nanometres around a center, as KiCad does: quarter turns are exact
+/// and everything else is rounded to the nearest nanometre.
+pub fn turn_nm(p: (i64, i64), center: (i64, i64), degrees: f64) -> (i64, i64) {
+    let (x, y) = (p.0 - center.0, p.1 - center.1);
+    let angle = degrees.rem_euclid(360.0);
+    let quarter = (angle / 90.0).round();
+    let (x, y) = if (angle - quarter * 90.0).abs() < 1e-9 {
+        match quarter as i64 % 4 {
+            0 => (x, y),
+            1 => (y, -x),
+            2 => (-x, -y),
+            _ => (-y, x),
+        }
+    } else {
+        let (x, y) = place((0.0, 0.0), angle, (x as f64, y as f64));
+        (x.round() as i64, y.round() as i64)
+    };
+    (center.0 + x, center.1 + y)
+}
+
 #[derive(Debug, Clone)]
 pub struct Footprint {
     pub uuid: String,
@@ -598,6 +618,21 @@ pub fn parse_board(text: &str) -> Result<Board, sexpr::ParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turns_are_exact_or_rounded() {
+        let (p, c) = ((1_237_258, 522_500), (1_000_000, 0));
+        assert_eq!(turn_nm(p, c, 180.0), (762_742, -522_500));
+        assert_eq!(turn_nm(p, c, 90.0), (1_522_500, -237_258));
+        assert_eq!(turn_nm(p, c, -90.0), (477_500, 237_258));
+        assert_eq!(turn_nm(p, c, 360.0), p);
+        // Off the quarter turns it agrees with `place` to the nearest nanometre.
+        let at = place((1e6, 0.0), 30.0, (237_258.0, 522_500.0));
+        assert_eq!(
+            turn_nm(p, c, 30.0),
+            (at.0.round() as i64, at.1.round() as i64)
+        );
+    }
 
     #[test]
     fn outline_measures_how_far_arcs_reach() {

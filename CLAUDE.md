@@ -64,6 +64,7 @@ It copies every stock footprint and checks that only the holes changed.
 * KiCad 10's IPC cannot add a footprint from text: `ParseAndCreateItemsFromString` is an empty stub (`api_handler_pcb.cpp`, 10.0 branch). Running `common.Control.updatePcbFromSchematic` opens the update dialog, and the reply only comes once it is closed. It also opens the Schematic Editor, whose lock file then makes `edit_schematic` refuse.
 * KiCad 10's IPC has no call for the board's design rules, so `rules.rs` reads the saved `.kicad_pro` and `.kicad_dru`. `GetNetClassForNets` does work and gives the class KiCad applies, so do not copy KiCad's pattern matching.
 * Edits go through one commit (`begin_commit` / `push_commit`, `drop_commit` on error) so one Ctrl+Z undoes them.
+* kipy turns a footprint's points itself and cuts off decimals, so `link._turn_exactly` replaces its `Vector2.rotate`. KiCad up to 10.0.9 calls a footprint different from its library copy over 1 nm (KiCad issue 26312, fixed on the 10.0 branch in December 2026).
 
 ## Autorouter
 

@@ -56,18 +56,15 @@ pub fn build(facts: Facts) -> Status {
 
     if let Some(err) = &facts.error {
         issues.push(format!("Could not reach KiCad: {err}"));
-        // KiCad gives the same answer in both cases: none.
-        if err.contains("Timed out") {
-            issues.push(
-                "Either KiCad is not running, or it is busy, for example with an open dialog."
-                    .to_string(),
-            );
-        }
-        issues.push(
-            "Open KiCad, open a board in the PCB editor and turn on the API in \
-             Preferences > Plugins."
-                .to_string(),
-        );
+        issues.push(if err.contains("is busy") {
+            "Ask the user to close any open dialog in KiCad or wait until it is done, then \
+             call this again."
+                .to_string()
+        } else {
+            "KiCad is probably not running. Open KiCad, open a board in the PCB editor and turn \
+             on the API in Preferences > Plugins."
+                .to_string()
+        });
         return Status {
             connected: false,
             ready: false,
@@ -146,12 +143,18 @@ mod tests {
     }
 
     #[test]
-    fn a_timeout_names_both_causes() {
-        let s = build(Facts {
-            error: Some("Failed to connect to KiCad: Timed out".into()),
-            ..Default::default()
-        });
-        assert!(s.issues[1].contains("not running") && s.issues[1].contains("dialog"));
+    fn busy_and_closed_get_their_own_advice() {
+        let advice = |error: &str| {
+            let error = Some(error.into());
+            build(Facts {
+                error,
+                ..Default::default()
+            })
+            .issues[1]
+                .clone()
+        };
+        assert!(advice("Failed to connect to KiCad: Timed out").contains("not running"));
+        assert!(advice("KiCad is busy, for example with an open dialog").contains("close any"));
     }
 
     #[test]

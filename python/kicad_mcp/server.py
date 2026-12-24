@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field
 
 from kicad_mcp import _core, autoroute as router
 from kicad_mcp.build import versions
-from kicad_mcp.link import DesignInputs, KiCadLink, Link
+from kicad_mcp.link import DesignInputs, KiCadBusy, KiCadLink, Link
 
 INSTRUCTIONS = """\
 Works with a running KiCad project: the live board in the PCB editor and the
@@ -173,6 +173,10 @@ class DesignCache:
         self.last_error: str | None = None
 
     def load(self) -> Any:
+        return self.fresh()[0]
+
+    def fresh(self) -> tuple[Any, tuple[str, ...]]:
+        """The design as it is now, and the KiCad session it came from."""
         with self._lock:
             # Taken first: a restart in between is then noticed by the next call.
             session = self._ask(self._link.session)
@@ -180,7 +184,7 @@ class DesignCache:
             self._design = _core.read_design(**inputs.as_kwargs())
             self._session = session
             self.last_error = None
-            return self._design
+            return self._design, session
 
     def _ask(self, question: Callable[[], Any]) -> Any:
         try:
@@ -197,9 +201,18 @@ class DesignCache:
         """The design, read again if KiCad was restarted or has another board open."""
         with self._lock:
             design = self._design
-            if design is not None and not refresh and self._ask(self._link.session) == self._session:
+            if design is not None and not refresh and self._current():
                 return design
         return self.load()
+
+    def _current(self) -> bool:
+        try:
+            return self._link.session() == self._session
+        except KiCadBusy:
+            return True  # it still runs, so the last design is the best there is
+        except Exception as exc:
+            self.last_error = f"Could not reach KiCad: {exc or type(exc).__name__}"
+            raise ToolError(self.last_error + ". Call `status` for help.") from exc
 
 
 def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
@@ -294,10 +307,10 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
 
     def edit(request: dict[str, Any], dry_run: bool) -> dict[str, Any]:
         # Plan against a fresh copy: the user may have changed the board.
-        design = cache.load()
-        return commit(json.loads(design.plan_edit(json.dumps(request))), dry_run)
+        design, session = cache.fresh()
+        return commit(json.loads(design.plan_edit(json.dumps(request))), session, dry_run)
 
-    def commit(plan: dict[str, Any], dry_run: bool) -> dict[str, Any]:
+    def commit(plan: dict[str, Any], session: tuple[str, ...], dry_run: bool) -> dict[str, Any]:
         if plan["errors"]:
             raise ToolError("Nothing was changed. " + " ".join(plan["errors"]))
         if not plan["ops"]:
@@ -307,7 +320,7 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
             result.update(applied=False, planned=plan["preview"])
             return result
         try:
-            done = link.apply_plan(plan["ops"], plan["summary"])
+            done = link.apply_plan(plan["ops"], plan["summary"], session)
         except Exception as exc:
             raise ToolError(f"KiCad refused the edit, so nothing was changed: {exc}") from exc
         _try_load(cache)
@@ -696,9 +709,10 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
             verdict = job.result["verdict"]
             if not verdict["clean"] and not accept_errors:
                 raise ToolError("Nothing was changed. " + verdict["summary"])
+            session = link.session()
             live = link.design_inputs().board_text or ""
             plan = json.loads(_core.router_plan(job.inputs.board_text, live, job.result["routed"]))
-            result = commit(plan, dry_run)
+            result = commit(plan, session, dry_run)
             if dry_run:
                 result.pop("planned")  # over a thousand edits; the summary counts them
                 return result

@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
-from kicad_mcp.link import DesignInputs, Facts
+from kicad_mcp.link import DesignInputs, Facts, KiCadBusy
 from kicad_mcp.server import create_server
 
 FIXTURE = Path(__file__).parent / "fixtures" / "divider"
@@ -172,6 +172,17 @@ def test_a_restarted_kicad_is_read_again():
     link.session = lambda: ("another token", str(FIXTURE), "divider.kicad_pcb")
     call(server, "get_component", reference="R1")
     call(server, "get_component", reference="R1")
+    assert link.calls == 2
+
+    def busy():
+        raise KiCadBusy
+
+    # A dialog in KiCad does not stop the read tools.
+    good, link.session = link.session, busy
+    call(server, "get_component", reference="R1")
+    with pytest.raises(ToolError, match="busy"):
+        call(server, "design_snapshot", refresh=True)
+    link.session = good
     assert link.calls == 2
 
     def closed():

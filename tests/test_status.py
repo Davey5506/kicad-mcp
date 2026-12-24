@@ -1,7 +1,10 @@
 import asyncio
+import threading
+
+import pytest
 
 from kicad_mcp import _core
-from kicad_mcp.link import Facts, KiCadLink
+from kicad_mcp.link import Facts, KiCadBusy, KiCadLink
 from kicad_mcp.server import create_server
 
 
@@ -89,10 +92,54 @@ def test_link_gives_up_after_one_new_connection(monkeypatch):
     monkeypatch.setattr("kipy.KiCad", kicad.connect)
     link = KiCadLink()
     link.session()
-    kicad.connect = None
     monkeypatch.setattr("kipy.KiCad", lambda **_: (_ for _ in ()).throw(OSError("closed")))
     kicad.starts = 2
     assert "closed" in link.collect().error
+
+
+def test_link_refuses_an_edit_planned_before_a_restart(monkeypatch):
+    kicad = RestartedKiCad()
+    monkeypatch.setattr("kipy.KiCad", kicad.connect)
+    link = KiCadLink()
+    session = link.session()
+    kicad.starts = 2
+    with pytest.raises(RuntimeError, match="restarted"):
+        link.apply_plan([], "test", session)
+
+
+def test_link_does_not_ask_a_busy_kicad_twice(monkeypatch):
+    kicad = RestartedKiCad()
+    monkeypatch.setattr("kipy.KiCad", kicad.connect)
+    link = KiCadLink(timeout_ms=50)
+    link.session()
+
+    def no_answer(_kind):
+        raise ConnectionError("Error receiving reply from KiCad: Timed out")
+
+    link._kicad.get_open_documents = no_answer
+    with pytest.raises(KiCadBusy):
+        link.session()
+    assert kicad.connections == 1
+    assert link.session() and kicad.connections == 2
+
+    # Another thread has the connection, as during a zone refill.
+    taken, done = threading.Event(), threading.Event()
+
+    def refill():
+        with link._in_use:
+            taken.set()
+            done.wait(5)
+
+    thread = threading.Thread(target=refill)
+    thread.start()
+    taken.wait(5)
+    try:
+        with pytest.raises(KiCadBusy):
+            link.session()
+    finally:
+        done.set()
+        thread.join()
+    assert link.session()
 
 
 def test_link_loads_kipy_before_any_thread_needs_it():

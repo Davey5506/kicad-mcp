@@ -98,6 +98,97 @@ pub fn turn_nm(p: (i64, i64), center: (i64, i64), degrees: f64) -> (i64, i64) {
     (center.0 + x, center.1 + y)
 }
 
+/// A text on the silkscreen, centred on `at`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Label {
+    pub text: String,
+    pub layer: String,
+    pub at: (f64, f64),
+    pub angle: f64,
+    /// Letter width and height, in mm.
+    pub size: (f64, f64),
+    pub thickness: f64,
+}
+
+impl Label {
+    /// About the area the text covers. Letters are at most as wide as their size.
+    pub fn area(&self) -> Shape {
+        let half = self.thickness / 2.0;
+        let lines = self.text.lines().count().max(1) as f64;
+        let letters = self.text.lines().map(|l| l.chars().count()).max();
+        let x = letters.unwrap_or(0) as f64 * self.size.0 / 2.0 + half;
+        let y = self.size.1 * (lines * 1.6 - 0.6) / 2.0 + half;
+        let corners = [(-x, -y), (x, -y), (x, y), (-x, y)];
+        Shape {
+            points: corners.map(|p| place(self.at, self.angle, p)).to_vec(),
+            closed: true,
+            filled: true,
+            grow: 0.0,
+        }
+    }
+
+    fn read(text: &str, node: &Node, origin: (f64, f64), rotation: f64) -> Option<Label> {
+        let layer = node.value("layer").filter(|l| l.ends_with(".SilkS"))?;
+        let effects = node.child("effects");
+        let hidden = |n: &Node| n.flag("hide");
+        if hidden(node) || effects.is_some_and(hidden) || text.trim().is_empty() {
+            return None;
+        }
+        let (x, y, angle) = node.at()?;
+        let font = effects.and_then(|e| e.child("font"));
+        let (h, w) = xy(font.and_then(|f| f.child("size"))).unwrap_or((1.0, 1.0));
+        let thickness = font
+            .and_then(|f| f.value("thickness"))
+            .and_then(|v| v.parse().ok());
+        Some(Label {
+            text: text.to_string(),
+            layer: layer.to_string(),
+            at: place(origin, rotation, (x, y)),
+            angle,
+            size: (w, h),
+            thickness: thickness.unwrap_or(0.15),
+        })
+    }
+}
+
+/// A silkscreen drawing or text.
+#[derive(Debug, Clone)]
+pub struct Silk {
+    pub layer: String,
+    pub shape: Shape,
+}
+
+impl Silk {
+    fn read(
+        item: &Node,
+        origin: (f64, f64),
+        rotation: f64,
+        reference: &str,
+        value: &str,
+    ) -> Option<Silk> {
+        let layer = item.value("layer").filter(|l| l.ends_with(".SilkS"))?;
+        let text = match item.head()? {
+            "gr_text" => item.arg(0),
+            "fp_text" => item.arg(1),
+            "property" => item.arg(1),
+            _ => None,
+        };
+        let shape = match text {
+            Some(t) => {
+                let t = t
+                    .replace("${REFERENCE}", reference)
+                    .replace("${VALUE}", value);
+                Label::read(&t, item, origin, rotation)?.area()
+            }
+            None => shape::drawn(item, origin, rotation)?,
+        };
+        Some(Silk {
+            layer: layer.to_string(),
+            shape,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Footprint {
     pub uuid: String,
@@ -115,6 +206,13 @@ pub struct Footprint {
     pub exclude_from_bom: bool,
     pub locked: bool,
     pub pads: Vec<Pad>,
+    /// Its reference text, if that is on the silkscreen and shown.
+    pub label: Option<Label>,
+    /// What it covers on the board: its pads and its outline on the fab layer. Unlike the
+    /// courtyard, this leaves out room kept free, such as for an antenna.
+    pub body: Option<BBox>,
+    /// Its other silkscreen, on the board.
+    pub silk: Vec<Silk>,
     /// Courtyard extent relative to the footprint, before rotation.
     pub courtyard: Option<BBox>,
 }
@@ -213,6 +311,8 @@ pub struct Board {
     pub title: String,
     pub copper_layers: Vec<String>,
     pub footprints: Vec<Footprint>,
+    /// Silkscreen that belongs to no footprint.
+    pub silk: Vec<Silk>,
     pub tracks: Vec<Track>,
     pub vias: Vec<Via>,
     pub copper: BTreeMap<String, NetCopper>,
@@ -390,6 +490,30 @@ fn footprint(node: &Node, table: &HashMap<String, String>) -> Footprint {
                 }
             })
             .collect(),
+        label: node
+            .children("property")
+            .find(|p| p.arg(0) == Some("Reference"))
+            .and_then(|p| Label::read(p.arg(1)?, p, (x, y), rotation)),
+        silk: node
+            .as_list()
+            .iter()
+            .filter(|n| match n.head() {
+                Some("property") => n.arg(0) != Some("Reference"),
+                Some("fp_text") => n.arg(0) != Some("reference"),
+                _ => true,
+            })
+            .filter_map(|n| {
+                let reference = node.property("Reference").unwrap_or("");
+                Silk::read(
+                    n,
+                    (x, y),
+                    rotation,
+                    reference,
+                    node.property("Value").unwrap_or(""),
+                )
+            })
+            .collect(),
+        body: None,
         courtyard: courtyard(node),
     }
 }
@@ -502,9 +626,23 @@ pub fn parse_board(text: &str) -> Result<Board, sexpr::ParseError> {
         }
     }
     for item in root.as_list().iter().skip(1) {
+        b.silk.extend(Silk::read(item, (0.0, 0.0), 0.0, "", ""));
         match item.head() {
             Some("footprint") | Some("module") => {
-                let fp = footprint(item, &table);
+                let mut fp = footprint(item, &table);
+                let fab = item.as_list().iter().filter(|n| {
+                    n.value("layer").is_some_and(|l| l.ends_with(".Fab"))
+                        && n.head().is_some_and(|h| h.starts_with("fp_"))
+                });
+                let fab: Vec<Shape> = fab
+                    .filter_map(|n| shape::drawn(n, (fp.x, fp.y), fp.rotation))
+                    .collect();
+                for s in fab.iter().chain(fp.pads.iter().flat_map(|p| &p.copper)) {
+                    for (x, y) in &s.points {
+                        BBox::add(&mut fp.body, x - s.grow, y - s.grow);
+                        BBox::add(&mut fp.body, x + s.grow, y + s.grow);
+                    }
+                }
                 b.footprints.push(fp);
                 for g in item
                     .as_list()

@@ -208,9 +208,9 @@ def apply_ops(board: Any, ops: list[dict[str, Any]]) -> dict[str, int]:
     from kipy.proto.common.types import KIID
 
     _turn_exactly()
-    done = {"moved": 0, "flipped": 0, "tracks": 0, "vias": 0, "zones": 0, "outline": 0, "deleted": 0, "locked": 0}
+    done = {"moved": 0, "flipped": 0, "tracks": 0, "vias": 0, "zones": 0, "outline": 0, "deleted": 0, "locked": 0, "labels": 0}
     by_id = {
-        op["uuid"]: op for op in ops if op["op"] in ("move", "lock", "edit_zone")
+        op["uuid"]: op for op in ops if op["op"] in ("move", "lock", "edit_zone", "label")
     }
     items = {}
     if by_id:
@@ -238,6 +238,16 @@ def apply_ops(board: Any, ops: list[dict[str, Any]]) -> dict[str, int]:
             item.locked = op["locked"]
             updated.append(item)
             done["locked"] += 1
+        elif kind == "label":
+            fp = items[op["uuid"]]
+            text = fp.reference_field.text
+            text.position = Vector2.from_xy(op["x_nm"], op["y_nm"])
+            text.attributes.angle = op["rotation_deg"]
+            if "size_nm" in op:
+                text.attributes.size = Vector2.from_xy(op["size_nm"], op["size_nm"])
+                text.attributes.stroke_width = op["thickness_nm"]
+            updated.append(fp)
+            done["labels"] += 1
         elif kind == "edit_zone":
             item = items[op["uuid"]]
             _set_zone(item, op)

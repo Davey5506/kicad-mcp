@@ -12,6 +12,7 @@ pub mod draw;
 pub mod edit;
 pub mod footlib;
 pub mod install;
+pub mod labels;
 pub mod netlist;
 pub mod outline;
 pub mod place;

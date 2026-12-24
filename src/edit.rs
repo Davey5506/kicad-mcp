@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 
 use crate::board::{BBox, Board, Footprint};
 use crate::design::natural;
+use crate::labels;
 use crate::table::num;
 use crate::tracks;
 use crate::zone;
@@ -67,6 +68,7 @@ impl Plan {
                         ""
                     }
                 ),
+                Some("label") => labels::preview(op),
                 Some("track") => format!(
                     "track {}, {} to {}, {} on {}, {} wide",
                     mm(&op["start"][0]),
@@ -406,6 +408,7 @@ pub fn plan(board: &Board, request: &Value) -> Plan {
         Some("via") => tracks::plan_via(board, request),
         Some("delete_routing") => tracks::plan_delete(board, request),
         Some("lock") => plan_lock(board, request),
+        Some("labels") => labels::plan(board, request),
         Some("add_zone") => zone::plan_add(board, request),
         Some("edit_zone") => zone::plan_edit(board, request),
         Some("delete_zone") => zone::plan_delete(board, request),
@@ -415,7 +418,9 @@ pub fn plan(board: &Board, request: &Value) -> Plan {
         },
     };
     if board.footprints.iter().any(|f| f.uuid.is_empty())
-        && p.ops.iter().any(|o| o["op"] == "move" || o["op"] == "lock")
+        && p.ops
+            .iter()
+            .any(|o| matches!(s(o, "op"), Some("move" | "lock" | "label")))
     {
         p.errors.push(
             "Some footprints have no id in the board data, so they cannot be edited safely.".into(),

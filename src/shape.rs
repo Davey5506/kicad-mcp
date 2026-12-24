@@ -136,65 +136,80 @@ pub fn of_pad(pad: &Node, center: Point, angle: f64, size: Point) -> Vec<Shape> 
         grow,
     }];
     let list = pad.child("primitives").map_or(&[][..], |p| p.as_list());
-    for item in list {
-        let xy = |key: &str| {
-            let n = item.child(key)?;
-            Some((n.arg_f64(0)?, n.arg_f64(1)?))
-        };
-        let (start, end) = (xy("start"), xy("end"));
-        let mut grow = number(item, "width").unwrap_or(0.0) / 2.0;
-        let mut filled = !matches!(item.value("fill"), Some("no" | "none"));
-        let (points, closed) = match (item.head(), start, end) {
-            (Some("gr_line"), Some(s), Some(e)) => (vec![s, e], false),
-            (Some("gr_arc"), Some(s), Some(e)) => {
-                (xy("mid").map_or(vec![s, e], |m| arc(s, m, e)), false)
-            }
-            (Some("gr_rect"), Some(s), Some(e)) => (vec![s, (e.0, s.1), e, (s.0, e.1)], true),
-            (Some("gr_circle"), _, Some(e)) => {
-                let Some(c) = xy("center") else { continue };
-                let opposite = (2.0 * c.0 - e.0, 2.0 * c.1 - e.1);
-                if filled {
-                    grow += (e.0 - c.0).hypot(e.1 - c.1);
-                    (vec![c], false)
-                } else {
-                    let side = (c.0 - (e.1 - c.1), c.1 + (e.0 - c.0));
-                    let mut round = arc(e, side, opposite);
-                    let other = (2.0 * c.0 - side.0, 2.0 * c.1 - side.1);
-                    round.extend(arc(opposite, other, e));
-                    (round, true)
-                }
-            }
-            (Some("gr_poly"), ..) => {
-                let pts = item.child("pts");
-                let mut points = Vec::new();
-                for p in pts.map_or(&[][..], |p| p.as_list()) {
-                    let at = |n: &Node| Some((n.arg_f64(0)?, n.arg_f64(1)?));
-                    match p.head() {
-                        Some("xy") => points.extend(at(p)),
-                        Some("arc") => {
-                            let corner = |key: &str| p.child(key).and_then(at);
-                            if let (Some(s), Some(m), Some(e)) =
-                                (corner("start"), corner("mid"), corner("end"))
-                            {
-                                points.extend(arc(s, m, e));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                (points, true)
-            }
-            _ => continue,
-        };
-        filled &= closed;
-        out.push(Shape {
-            points: on_board(points),
-            closed,
-            filled,
-            grow,
-        });
-    }
+    out.extend(list.iter().filter_map(|item| drawn(item, center, angle)));
     out
+}
+
+/// Line width of a drawn item, in mm.
+pub fn width(item: &Node) -> f64 {
+    let width = item.child("stroke").unwrap_or(item).value("width");
+    width.and_then(|v| v.parse().ok()).unwrap_or(0.0)
+}
+
+/// A drawn line, arc, rectangle, circle or polygon, of a board, footprint or pad.
+pub fn drawn(item: &Node, center: Point, angle: f64) -> Option<Shape> {
+    let kind = item.head()?.split_once('_').map(|(_, k)| k);
+    let xy = |key: &str| {
+        let n = item.child(key)?;
+        Some((n.arg_f64(0)?, n.arg_f64(1)?))
+    };
+    let (start, end) = (xy("start"), xy("end"));
+    let mut grow = width(item) / 2.0;
+    let mut filled = match item.value("fill") {
+        Some(fill) => !matches!(fill, "no" | "none"),
+        None => kind == Some("poly") || grow == 0.0,
+    };
+    let (points, closed) = match (kind, start, end) {
+        (Some("line"), Some(s), Some(e)) => (vec![s, e], false),
+        (Some("arc"), Some(s), Some(e)) => (xy("mid").map_or(vec![s, e], |m| arc(s, m, e)), false),
+        (Some("rect"), Some(s), Some(e)) => (vec![s, (e.0, s.1), e, (s.0, e.1)], true),
+        (Some("circle"), _, Some(e)) => {
+            let c = xy("center")?;
+            let opposite = (2.0 * c.0 - e.0, 2.0 * c.1 - e.1);
+            if filled {
+                grow += (e.0 - c.0).hypot(e.1 - c.1);
+                (vec![c], false)
+            } else {
+                let side = (c.0 - (e.1 - c.1), c.1 + (e.0 - c.0));
+                let mut round = arc(e, side, opposite);
+                let other = (2.0 * c.0 - side.0, 2.0 * c.1 - side.1);
+                round.extend(arc(opposite, other, e));
+                (round, true)
+            }
+        }
+        (Some("poly"), ..) => {
+            let pts = item.child("pts");
+            let mut points = Vec::new();
+            for p in pts.map_or(&[][..], |p| p.as_list()) {
+                let at = |n: &Node| Some((n.arg_f64(0)?, n.arg_f64(1)?));
+                match p.head() {
+                    Some("xy") => points.extend(at(p)),
+                    Some("arc") => {
+                        let corner = |key: &str| p.child(key).and_then(at);
+                        if let (Some(s), Some(m), Some(e)) =
+                            (corner("start"), corner("mid"), corner("end"))
+                        {
+                            points.extend(arc(s, m, e));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (points, true)
+        }
+        _ => return None,
+    };
+    filled &= closed;
+    let points: Vec<Point> = points
+        .into_iter()
+        .map(|p| place(center, angle, p))
+        .collect();
+    (!points.is_empty()).then_some(Shape {
+        points,
+        closed,
+        filled,
+        grow,
+    })
 }
 
 #[cfg(test)]

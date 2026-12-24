@@ -45,6 +45,8 @@ class DesignInputs:
 class Link(Protocol):
     def collect(self) -> Facts: ...
 
+    def session(self) -> tuple[str, ...]: ...
+
     def design_inputs(self) -> DesignInputs: ...
 
     def apply_plan(self, ops: list[dict[str, Any]], message: str) -> dict[str, int]: ...
@@ -276,14 +278,36 @@ class KiCadLink:
             )
         return self._kicad
 
+    def _boards(self) -> list[Any]:
+        """The boards open in KiCad. Every use of the connection starts here: a KiCad that
+        was restarted refuses the old connection, so this makes a new one and asks again.
+        It only reads, so asking twice is safe."""
+        from kipy.proto.common.types import DocumentType
+
+        reused = self._kicad is not None
+        try:
+            return list(self._connect().get_open_documents(DocumentType.DOCTYPE_PCB))
+        except Exception:
+            self._kicad = None
+            if not reused:
+                raise
+        return self._boards()
+
+    def session(self) -> tuple[str, ...]:
+        """Differs once KiCad was restarted or another board was opened."""
+        boards = self._boards()
+        # KiCad makes a new token each time it starts.
+        token = self._connect()._client._kicad_token
+        return (token, *(p for b in boards[:1] for p in (b.project.path, b.board_filename)))
+
     def collect(self) -> Facts:
         from kipy.proto.common.types import DocumentType
 
         try:
+            boards = self._boards()
             kicad = self._connect()
             version = kicad.get_version()
             api = kicad.get_api_version()
-            boards = kicad.get_open_documents(DocumentType.DOCTYPE_PCB)
             # KiCad 9 and 10 answer this with an error or an empty list.
             try:
                 schematics = kicad.get_open_documents(DocumentType.DOCTYPE_SCHEMATIC)
@@ -306,11 +330,7 @@ class KiCadLink:
 
     def design_inputs(self) -> DesignInputs:
         """Fetches the open board as text, which includes unsaved edits, and the project location."""
-        try:
-            board = self._connect().get_board()
-        except Exception:
-            self._kicad = None
-            raise
+        board = self._board()
         doc = board.document
         inputs = DesignInputs(
             project_path=doc.project.path or None,
@@ -347,6 +367,8 @@ class KiCadLink:
             return None
 
     def _board(self) -> Any:
+        if not self._boards():
+            raise RuntimeError("no board is open in the PCB editor")
         try:
             return self._connect().get_board()
         except Exception:

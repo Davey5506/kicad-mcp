@@ -9,7 +9,7 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal
 
@@ -19,6 +19,7 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
 from kicad_mcp import _core, autoroute as router
+from kicad_mcp.build import versions
 from kicad_mcp.link import DesignInputs, KiCadLink, Link
 
 INSTRUCTIONS = """\
@@ -30,7 +31,8 @@ it: it gives the board size and layers, the parts, the nets and any places where
 the schematic and board disagree. Use `get_component`, `get_net`,
 `list_components`, `list_nets` and `design_findings` for detail. Call
 `design_snapshot` with refresh=true after the user changes the design in KiCad.
-If anything fails, call `status` to see whether KiCad is reachable.
+If anything fails, call `status` to see whether KiCad is reachable. Tell the user
+about a `notice` in the snapshot: an outdated connector is running.
 
 Lists come as `columns` and `rows`. `every_row` holds what all shown rows share,
 and a column that would be empty is left out. `total` above `shown` means there
@@ -167,27 +169,37 @@ class DesignCache:
         self._link = link
         self._lock = threading.Lock()
         self._design: Any = None
+        self._session: tuple[str, ...] = ()
         self.last_error: str | None = None
 
     def load(self) -> Any:
         with self._lock:
-            try:
-                inputs = self._link.design_inputs()
-            except Exception as exc:
-                self.last_error = f"Could not reach KiCad: {exc or type(exc).__name__}"
-                raise ToolError(self.last_error + ". Call `status` for help.") from exc
+            # Taken first: a restart in between is then noticed by the next call.
+            session = self._ask(self._link.session)
+            inputs = self._ask(self._link.design_inputs)
             self._design = _core.read_design(**inputs.as_kwargs())
+            self._session = session
             self.last_error = None
             return self._design
+
+    def _ask(self, question: Callable[[], Any]) -> Any:
+        try:
+            return question()
+        except Exception as exc:
+            self.last_error = f"Could not reach KiCad: {exc or type(exc).__name__}"
+            raise ToolError(self.last_error + ". Call `status` for help.") from exc
 
     def forget(self) -> None:
         with self._lock:
             self._design = None
 
     def get(self, refresh: bool = False) -> Any:
-        if refresh or self._design is None:
-            return self.load()
-        return self._design
+        """The design, read again if KiCad was restarted or has another board open."""
+        with self._lock:
+            design = self._design
+            if design is not None and not refresh and self._ask(self._link.session) == self._session:
+                return design
+        return self.load()
 
 
 def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
@@ -217,7 +229,7 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
     @server.tool(title="KiCad status", annotations=READ_ONLY)
     def status() -> dict[str, Any]:
         """Report whether KiCad is reachable, what is open and what this version supports."""
-        return _core.build_status(**link.collect().as_kwargs())
+        return _core.build_status(**link.collect().as_kwargs(), **versions())
 
     @server.tool(title="Design snapshot", annotations=READ_ONLY)
     def design_snapshot(refresh: bool = False) -> dict[str, Any]:
@@ -226,7 +238,9 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
 
         refresh: read KiCad again instead of using the copy taken earlier.
         """
-        return json.loads(cache.get(refresh).summary())
+        out = json.loads(cache.get(refresh).summary())
+        notice = _core.outdated(**versions())
+        return {"notice": notice, **out} if notice else out
 
     @server.tool(title="Component details", annotations=READ_ONLY)
     def get_component(reference: str, filter: str = "", limit: int = 200) -> dict[str, Any]:

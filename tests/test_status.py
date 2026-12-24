@@ -52,6 +52,49 @@ def test_real_link_without_kicad_reports_error():
     assert not out["connected"]
 
 
+class RestartedKiCad:
+    """Refuses a connection made before its last start, as KiCad does."""
+
+    def __init__(self) -> None:
+        self.starts = 1
+        self.connections = 0
+
+    def connect(self, **_: object):
+        from types import SimpleNamespace
+
+        token, self.connections = self.starts, self.connections + 1
+
+        def documents(_kind):
+            if token != self.starts:
+                raise RuntimeError("the provided kicad_token did not match")
+            project = SimpleNamespace(name="demo", path="C:/demo")
+            return [SimpleNamespace(project=project, board_filename="demo.kicad_pcb")]
+
+        client = SimpleNamespace(_kicad_token=str(token))
+        return SimpleNamespace(get_open_documents=documents, _client=client)
+
+
+def test_link_reconnects_when_kicad_restarted(monkeypatch):
+    kicad = RestartedKiCad()
+    monkeypatch.setattr("kipy.KiCad", kicad.connect)
+    link = KiCadLink()
+    before = link.session()
+    assert link.session() == before and kicad.connections == 1
+    kicad.starts = 2
+    assert link.session() != before and kicad.connections == 2
+
+
+def test_link_gives_up_after_one_new_connection(monkeypatch):
+    kicad = RestartedKiCad()
+    monkeypatch.setattr("kipy.KiCad", kicad.connect)
+    link = KiCadLink()
+    link.session()
+    kicad.connect = None
+    monkeypatch.setattr("kipy.KiCad", lambda **_: (_ for _ in ()).throw(OSError("closed")))
+    kicad.starts = 2
+    assert "closed" in link.collect().error
+
+
 def test_link_loads_kipy_before_any_thread_needs_it():
     import subprocess
     import sys

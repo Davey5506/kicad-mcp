@@ -14,6 +14,22 @@ pub struct Facts {
     pub project_path: Option<String>,
     pub boards: Vec<String>,
     pub schematics: Vec<String>,
+    /// The connector's build when the server started, and the one on disk now.
+    pub running: Option<String>,
+    pub installed: Option<String>,
+}
+
+/// What to tell the user when the server that runs is not the one installed.
+pub fn outdated(running: Option<&str>, installed: Option<&str>) -> Option<String> {
+    let (running, installed) = (running?, installed?);
+    (running != installed).then(|| {
+        format!(
+            "This connector is build {running}, but build {installed} is installed now. Ask the \
+             user to quit and reopen Claude Desktop to load the installed one. If they did not \
+             just update the plugin, it may be an older one: they should check the plugin in \
+             KiCad's Plugin and Content Manager first."
+        )
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -33,9 +49,20 @@ pub struct Status {
 
 pub fn build(facts: Facts) -> Status {
     let mut issues = Vec::new();
+    issues.extend(outdated(
+        facts.running.as_deref(),
+        facts.installed.as_deref(),
+    ));
 
     if let Some(err) = &facts.error {
         issues.push(format!("Could not reach KiCad: {err}"));
+        // KiCad gives the same answer in both cases: none.
+        if err.contains("Timed out") {
+            issues.push(
+                "Either KiCad is not running, or it is busy, for example with an open dialog."
+                    .to_string(),
+            );
+        }
         issues.push(
             "Open KiCad, open a board in the PCB editor and turn on the API in \
              Preferences > Plugins."
@@ -116,6 +143,35 @@ mod tests {
         assert!(!s.connected);
         assert!(!s.ready);
         assert!(s.issues[0].contains("refused"));
+    }
+
+    #[test]
+    fn a_timeout_names_both_causes() {
+        let s = build(Facts {
+            error: Some("Failed to connect to KiCad: Timed out".into()),
+            ..Default::default()
+        });
+        assert!(s.issues[1].contains("not running") && s.issues[1].contains("dialog"));
+    }
+
+    #[test]
+    fn says_when_another_build_is_installed() {
+        assert!(outdated(Some("0.1.0+ga"), Some("0.1.0+ga")).is_none());
+        // Without an installed version, KiCad is replacing it right now.
+        assert!(outdated(Some("0.1.0+ga"), None).is_none());
+        // Shown with or without a connection, and the board can still be used.
+        for error in [None, Some("refused".to_string())] {
+            let s = build(Facts {
+                error,
+                kicad_version: kicad10(),
+                boards: vec!["demo.kicad_pcb".into()],
+                running: Some("0.1.0+ga".into()),
+                installed: Some("0.1.0+gb".into()),
+                ..Default::default()
+            });
+            assert!(s.issues[0].contains("0.1.0+gb") && s.issues[0].contains("Claude Desktop"));
+            assert_eq!(s.ready, s.connected);
+        }
     }
 
     #[test]

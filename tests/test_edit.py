@@ -92,10 +92,28 @@ def test_delete_routing_and_tracks():
     link = EditLink()
     server = create_server(link, preload=False)
     call(server, "delete_routing", net="GND")
-    assert link.applied[-1][0] == [{"op": "delete", "uuids": ["40000000-0000-0000-0000-000000000002"]}]
+    assert [o["uuids"] for o in link.applied[-1][0]] == [["40000000-0000-0000-0000-000000000002"]]
     out = call(server, "add_tracks", net="/MID", points=[[110, 99.2], [116, 99.2], [116, 104.8], [114, 104.8]])
     assert out["summary"] == "Add 3 track segments on /MID"
     assert out["warnings"] == []
+
+
+def test_routes_with_vias_and_delete_by_point():
+    link = EditLink()
+    server = create_server(link, preload=False)
+    routes = [
+        {"net": "/MID", "points": [[110, 99.2], [116, 99.2, "B.Cu"], [116, 104.8, "F.Cu"], [114, 104.8]]},
+        {"net": "GND", "points": [[104, 104, "B.Cu"]]},
+    ]
+    out = call(server, "add_routes", routes=routes)
+    assert out["summary"] == "Add 3 track segments and 3 vias on 2 nets"
+    assert [o["op"] for o in link.applied[-1][0]] == ["track", "via", "track", "via", "track", "via"]
+    with pytest.raises(ToolError, match="short"):
+        call(server, "add_routes", routes=[{"net": "GND", "points": [[108, 100.8], [112, 100.8]]}])
+    with pytest.raises(ToolError, match="a net, an area or points"):
+        call(server, "delete_routing")
+    out = call(server, "delete_routing", area=[0, 0, 300, 300], dry_run=True)
+    assert out["planned"] and all(p.startswith("delete the ") for p in out["planned"])
 
 
 class FakeBoard:

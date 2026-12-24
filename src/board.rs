@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::sexpr::{self, Node};
+use crate::shape::{self, Shape};
 use crate::zone::Zone;
 
 #[derive(Debug, Clone)]
@@ -16,18 +17,24 @@ pub struct Pad {
     /// Position on the board, in mm.
     pub at: (f64, f64),
     pub size: (f64, f64),
+    /// The real shape of the copper, on the board.
+    pub copper: Vec<Shape>,
+    /// How far the copper reaches from `at`, in mm.
+    pub reach: f64,
+    /// For cut corners or slanted sides, which `copper` leaves out: the part that is
+    /// copper in any case.
+    pub core: Option<Shape>,
+    pub hole: Option<Shape>,
     /// Orientation on the board in degrees, footprint rotation included.
     pub angle: f64,
     pub layers: Vec<String>,
 }
 
 impl Pad {
-    /// Whether a board point lies on the pad's rectangle, grown by `margin` mm.
-    pub fn contains(&self, p: (f64, f64), margin: f64) -> bool {
-        let (dx, dy) = (p.0 - self.at.0, p.1 - self.at.1);
-        let (s, c) = self.angle.to_radians().sin_cos();
-        let (lx, ly) = (c * dx - s * dy, s * dx + c * dy);
-        lx.abs() <= self.size.0 / 2.0 + margin && ly.abs() <= self.size.1 / 2.0 + margin
+    /// Distance from the pad's copper to a line segment, below zero inside it.
+    pub fn distance(&self, a: (f64, f64), b: (f64, f64)) -> f64 {
+        let each = self.copper.iter().map(|s| s.distance(a, b));
+        each.fold(f64::MAX, f64::min)
     }
 
     /// Whether the pad has copper on a layer.
@@ -48,6 +55,7 @@ pub struct Track {
     /// A point along the curve, for an arc.
     pub mid: Option<(f64, f64)>,
     pub width: f64,
+    pub locked: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +65,9 @@ pub struct Via {
     pub at: (f64, f64),
     pub size: f64,
     pub drill: f64,
+    /// First and last layer. Empty when not given, for a via through the whole board.
+    pub layers: Vec<String>,
+    pub locked: bool,
 }
 
 /// Turns a footprint-local point into a board point. KiCad's Y axis points
@@ -196,6 +207,19 @@ pub struct Board {
 }
 
 impl Board {
+    /// Whether a via reaches a layer. Blind, buried and micro vias do not reach all.
+    pub fn via_on(&self, via: &Via, layer: &str) -> bool {
+        let index = |l: &str| self.copper_layers.iter().position(|c| c == l);
+        let ends = (via.layers.first(), via.layers.last());
+        let (Some(from), Some(to)) = ends else {
+            return true;
+        };
+        match (index(from), index(to), index(layer)) {
+            (Some(a), Some(b), Some(l)) => l >= a.min(b) && l <= a.max(b),
+            _ => true,
+        }
+    }
+
     /// Every net name that a pad, track, via or zone uses.
     pub fn net_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self
@@ -315,30 +339,44 @@ fn footprint(node: &Node, table: &HashMap<String, String>) -> Footprint {
             .children("pad")
             .map(|p| {
                 let local = p.at().map(|(x, y, _)| (x, y)).unwrap_or_default();
+                let size = xy(p.child("size")).unwrap_or_default();
+                let at = place((x, y), rotation, local);
+                let angle = p.at().map(|(_, _, a)| a).unwrap_or(0.0);
+                let drill = p.child("drill");
+                let offset = xy(drill.and_then(|d| d.child("offset"))).unwrap_or_default();
+                let copper = shape::of_pad(p, place(at, angle, offset), angle, size);
+                let far = |s: &Shape| {
+                    let r = s.points.iter().map(|q| (q.0 - at.0).hypot(q.1 - at.1));
+                    r.fold(0.0, f64::max) + s.grow
+                };
                 Pad {
                     number: p.arg(0).unwrap_or("").to_string(),
                     net: net_name(p, table),
                     pin_type: p.value("pintype").unwrap_or("").to_string(),
                     local,
-                    at: place((x, y), rotation, local),
-                    size: xy(p.child("size")).unwrap_or_default(),
-                    angle: p.at().map(|(_, _, a)| a).unwrap_or(0.0),
-                    layers: p
-                        .child("layers")
-                        .map(|l| {
-                            l.as_list()
-                                .iter()
-                                .skip(1)
-                                .filter_map(Node::as_atom)
-                                .map(str::to_string)
-                                .collect()
-                        })
-                        .unwrap_or_default(),
+                    at,
+                    size,
+                    reach: copper.iter().map(far).fold(0.0, f64::max),
+                    copper,
+                    core: (p.arg(2) == Some("trapezoid") || p.child("chamfer_ratio").is_some())
+                        .then(|| shape::slot(place(at, angle, offset), angle, size, 0.7)),
+                    hole: drill.and_then(|d| {
+                        let mut sides = (0..3).filter_map(|i| d.arg_f64(i));
+                        let w = sides.next()?;
+                        Some(shape::slot(at, angle, (w, sides.next().unwrap_or(w)), 1.0))
+                    }),
+                    angle,
+                    layers: atoms(p.child("layers")),
                 }
             })
             .collect(),
         courtyard: courtyard(node),
     }
+}
+
+fn atoms(node: Option<&Node>) -> Vec<String> {
+    let all = node.map_or(&[][..], |n| n.as_list()).iter().skip(1);
+    all.filter_map(Node::as_atom).map(str::to_string).collect()
 }
 
 /// Centre and radius of the circle through three points. None when they lie on a line.
@@ -480,6 +518,7 @@ pub fn parse_board(text: &str) -> Result<Board, sexpr::ParseError> {
                             .value("width")
                             .and_then(|w| w.parse().ok())
                             .unwrap_or(0.0),
+                        locked: item.flag("locked"),
                     });
                 }
                 let c = b.copper.entry(net).or_default();
@@ -507,6 +546,8 @@ pub fn parse_board(text: &str) -> Result<Board, sexpr::ParseError> {
                         .value("drill")
                         .and_then(|w| w.parse().ok())
                         .unwrap_or(0.0),
+                    layers: atoms(item.child("layers")),
+                    locked: item.flag("locked"),
                 });
                 b.copper
                     .entry(net_name(item, &table))

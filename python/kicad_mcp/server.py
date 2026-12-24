@@ -39,7 +39,7 @@ and a column that would be empty is left out. `total` above `shown` means there
 is more: narrow the call with filter or area before raising limit. Ask for the
 part of a large board you are working on, not all of it.
 
-Edits (`move_footprints`, `arrange_footprints`, `add_tracks`, `add_via`,
+Edits (`move_footprints`, `arrange_footprints`, `add_tracks`, `add_routes`, `add_via`,
 `delete_routing`, `set_locked`, `add_zone`, `edit_zone`, `delete_zone`) work in
 millimetres on the live board. Each one
 is checked first and applied as a single step the user can undo with Ctrl+Z in
@@ -109,6 +109,20 @@ class Move(BaseModel):
     rotation_deg: float | None = Field(None, description="New rotation in degrees, counterclockwise")
     rotate_by_deg: float | None = Field(None, description="Turn by this many degrees")
     side: Literal["top", "bottom"] | None = Field(None, description="Board side")
+
+
+class Route(BaseModel):
+    """One path of a net."""
+
+    net: str
+    points: list[tuple[float, float] | tuple[float, float, str]] = Field(
+        description="The path as [x_mm, y_mm]. [x_mm, y_mm, layer] puts a via there and goes on "
+        "on that layer. A single point with a layer is a via alone"
+    )
+    layer: str = Field("F.Cu", description="Layer the path starts on")
+    width_mm: float = 0.25
+    via_diameter_mm: float = 0.6
+    via_drill_mm: float = 0.3
 
 
 class NewPart(BaseModel):
@@ -336,7 +350,7 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
         if plan["errors"]:
             raise ToolError("Nothing was changed. " + " ".join(plan["errors"]))
         if not plan["ops"]:
-            raise ToolError("Nothing to change.")
+            raise ToolError(" ".join(["Nothing to change.", *plan["warnings"]]))
         result = {"summary": plan["summary"], "warnings": plan["warnings"]}
         if dry_run:
             result.update(applied=False, planned=plan["preview"])
@@ -431,8 +445,18 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
         dry_run: bool = False,
     ) -> dict[str, Any]:
         """Route a net as straight segments through the points, given as [x_mm, y_mm].
-        Refuses points that touch copper of another net. get_net and get_component give pad positions."""
+        Refuses a path that touches copper of another net. get_net and get_component give pad
+        positions. For more than one path, or one with vias, use add_routes."""
         request = {"kind": "tracks", "net": net, "points": points, "layer": layer, "width_mm": width_mm}
+        return edit(request, dry_run)
+
+    @server.tool(title="Add routes", annotations=EDIT)
+    def add_routes(routes: list[Route], dry_run: bool = False) -> dict[str, Any]:
+        """Route several paths of any nets, with vias, as one step. Send all paths you have worked
+        out in one call. Nothing is added if any path touches another net's copper, on the board or
+        in the same call. Clearances are not checked here: use run_drc afterwards, and take
+        widths and via sizes from get_design_rules."""
+        request = {"kind": "tracks", "routes": [r.model_dump() for r in routes]}
         return edit(request, dry_run)
 
     @server.tool(title="Add via", annotations=EDIT)
@@ -457,12 +481,25 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
 
     @server.tool(title="Delete routing", annotations=DELETE)
     def delete_routing(
-        net: str, layer: str | None = None, include_vias: bool = True, dry_run: bool = False
+        net: str | None = None,
+        layer: str | None = None,
+        include_vias: bool = True,
+        area: Annotated[
+            tuple[float, float, float, float] | None,
+            Field(description="Only vias centred in this rectangle and tracks with their whole centre line in it: [x1, y1, x2, y2] in mm"),
+        ] = None,
+        points: Annotated[
+            list[tuple[float, float]] | None,
+            Field(description="Only tracks and vias under these points, as [x_mm, y_mm]"),
+        ] = None,
+        dry_run: bool = False,
     ) -> dict[str, Any]:
-        """Remove a net's tracks, on one layer or all, and its vias when no layer is given."""
-        request: dict[str, Any] = {"kind": "delete_routing", "net": net, "include_vias": include_vias}
-        if layer:
-            request["layer"] = layer
+        """Remove tracks, and vias when no layer is given. Give a net, an area, points or a mix;
+        only what fits all of them goes. For one wrong segment, give a point on it. Locked tracks
+        and vias stay. dry_run lists what would go."""
+        request: dict[str, Any] = {"kind": "delete_routing", "include_vias": include_vias}
+        given = {"net": net, "layer": layer, "area": area, "points": points}
+        request.update({k: v for k, v in given.items() if v is not None})
         return edit(request, dry_run)
 
     @server.tool(title="Lock or unlock footprints", annotations=EDIT)

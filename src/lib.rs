@@ -24,10 +24,12 @@ pub mod schematic;
 pub mod schfile;
 pub mod schtools;
 pub mod sexpr;
+pub mod shape;
 pub mod source;
 pub mod status;
 pub mod symlib;
 pub mod table;
+pub mod tracks;
 pub mod views;
 pub mod zone;
 

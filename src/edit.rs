@@ -8,11 +8,12 @@ use serde_json::{json, Value};
 use crate::board::{BBox, Board, Footprint};
 use crate::design::natural;
 use crate::table::num;
+use crate::tracks;
 use crate::zone;
 
 const NM_PER_MM: f64 = 1_000_000.0;
 /// How close two points must be to count as touching, in mm.
-const TOUCH_MM: f64 = 0.001;
+pub(crate) const TOUCH_MM: f64 = 0.001;
 /// Courtyard overlaps smaller than this, in mm², are ignored.
 const OVERLAP_MM2: f64 = 0.01;
 /// How many operations a preview spells out.
@@ -105,9 +106,22 @@ impl Plan {
                 other => other.unwrap_or("?").to_string(),
             }
         };
-        let mut lines: Vec<String> = self.ops.iter().take(PREVIEW_LIMIT).map(line).collect();
-        if self.ops.len() > PREVIEW_LIMIT {
-            lines.push(format!("and {} more", self.ops.len() - PREVIEW_LIMIT));
+        // A deletion lists its items where it knows them.
+        let all: Vec<String> = self
+            .ops
+            .iter()
+            .flat_map(|op| match op["items"].as_array() {
+                Some(items) => items
+                    .iter()
+                    .filter_map(|i| i.as_str().map(String::from))
+                    .collect(),
+                None => vec![line(op)],
+            })
+            .collect();
+        let more = all.len().saturating_sub(PREVIEW_LIMIT);
+        let mut lines: Vec<String> = all.into_iter().take(PREVIEW_LIMIT).collect();
+        if more > 0 {
+            lines.push(format!("and {more} more"));
         }
         lines
     }
@@ -353,207 +367,9 @@ pub fn plan_arrange(board: &Board, request: &Value) -> Plan {
     plan
 }
 
-fn net_names(board: &Board) -> BTreeSet<String> {
-    board.net_names().into_iter().collect()
-}
-
 #[cfg(test)]
 fn near(a: (f64, f64), b: (f64, f64)) -> bool {
     (a.0 - b.0).abs() <= TOUCH_MM && (a.1 - b.1).abs() <= TOUCH_MM
-}
-
-/// Distance from a point to a line segment, in mm.
-fn seg_distance(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
-    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-    let len2 = dx * dx + dy * dy;
-    let t = if len2 == 0.0 {
-        0.0
-    } else {
-        (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0)
-    };
-    (p.0 - a.0 - t * dx).hypot(p.1 - a.1 - t * dy)
-}
-
-/// What copper sits at a point, as (net, description).
-fn copper_at(board: &Board, p: (f64, f64), layer: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for fp in &board.footprints {
-        for pad in &fp.pads {
-            if pad.on_layer(layer) && pad.contains(p, TOUCH_MM) {
-                out.push((
-                    pad.net.clone(),
-                    format!("pad {}.{}", fp.reference, pad.number),
-                ));
-            }
-        }
-    }
-    for t in board.tracks.iter().filter(|t| t.layer == layer) {
-        if seg_distance(p, t.start, t.end) <= t.width / 2.0 + TOUCH_MM {
-            out.push((t.net.clone(), "a track".into()));
-        }
-    }
-    for v in &board.vias {
-        if (v.at.0 - p.0).hypot(v.at.1 - p.1) <= v.size / 2.0 + TOUCH_MM {
-            out.push((v.net.clone(), "a via".into()));
-        }
-    }
-    out
-}
-
-pub fn plan_tracks(board: &Board, request: &Value) -> Plan {
-    let mut plan = Plan::default();
-    let net = s(request, "net").unwrap_or("");
-    let layer = s(request, "layer").unwrap_or("F.Cu");
-    let width = f(request, "width_mm").unwrap_or(0.25);
-    if !net_names(board).contains(net) {
-        plan.errors.push(format!(
-            "There is no net {net:?} on the board. Use list_nets to find its name."
-        ));
-    }
-    if !board.copper_layers.iter().any(|l| l == layer) {
-        plan.errors.push(format!(
-            "{layer} is not a copper layer of this board: {}.",
-            board.copper_layers.join(", ")
-        ));
-    }
-    if width.is_nan() || width <= 0.0 {
-        plan.errors
-            .push("Track width must be more than 0 mm.".into());
-    }
-    let points: Vec<(f64, f64)> = request
-        .get("points")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|p| Some((p.get(0)?.as_f64()?, p.get(1)?.as_f64()?)))
-        .collect();
-    if points.len() < 2 {
-        plan.errors
-            .push("A track needs at least two points.".into());
-    }
-    for (i, &p) in points.iter().enumerate() {
-        let here = copper_at(board, p, layer);
-        for (other, what) in &here {
-            if !other.is_empty() && other != net {
-                plan.errors.push(format!(
-                    "Point ({:.3}, {:.3}) touches {what} on net {other}, which would short it to {net}.",
-                    p.0, p.1
-                ));
-            }
-        }
-        let end = i == 0 || i == points.len() - 1;
-        if end && !here.iter().any(|(n, _)| n == net) {
-            plan.warnings.push(format!(
-                "The track end at ({:.3}, {:.3}) does not meet any copper of {net}.",
-                p.0, p.1
-            ));
-        }
-        if let Some(o) = board.outline {
-            if !o.contains(p.0, p.1) {
-                plan.warnings.push(format!(
-                    "Point ({:.3}, {:.3}) is outside the board outline.",
-                    p.0, p.1
-                ));
-            }
-        }
-    }
-    for w in points.windows(2) {
-        plan.ops.push(json!({
-            "op": "track",
-            "net": net,
-            "layer": layer,
-            "width_nm": nm(width),
-            "start": [nm(w[0].0), nm(w[0].1)],
-            "end": [nm(w[1].0), nm(w[1].1)],
-        }));
-    }
-    plan.summary = format!(
-        "Add {} track segment{} on {net}",
-        plan.ops.len(),
-        if plan.ops.len() == 1 { "" } else { "s" }
-    );
-    plan
-}
-
-pub fn plan_via(board: &Board, request: &Value) -> Plan {
-    let mut plan = Plan::default();
-    let net = s(request, "net").unwrap_or("");
-    let (Some(x), Some(y)) = (f(request, "x_mm"), f(request, "y_mm")) else {
-        plan.errors.push("A via needs x_mm and y_mm.".into());
-        return plan;
-    };
-    let diameter = f(request, "diameter_mm").unwrap_or(0.6);
-    let drill = f(request, "drill_mm").unwrap_or(0.3);
-    if !net_names(board).contains(net) {
-        plan.errors
-            .push(format!("There is no net {net:?} on the board."));
-    }
-    if drill.is_nan() || drill <= 0.0 || diameter.is_nan() || diameter <= drill {
-        plan.errors.push(
-            "The via diameter must be larger than its drill, and both more than 0 mm.".into(),
-        );
-    }
-    for layer in &board.copper_layers {
-        for (other, what) in copper_at(board, (x, y), layer) {
-            if !other.is_empty() && other != net {
-                plan.errors.push(format!(
-                    "The via would touch {what} on net {other} on {layer}."
-                ));
-            }
-        }
-    }
-    if let Some(o) = board.outline {
-        if !o.contains(x, y) {
-            plan.warnings
-                .push("The via is outside the board outline.".into());
-        }
-    }
-    plan.ops.push(json!({
-        "op": "via", "net": net, "x_nm": nm(x), "y_nm": nm(y),
-        "diameter_nm": nm(diameter), "drill_nm": nm(drill),
-    }));
-    plan.summary = format!("Add a via on {net}");
-    plan
-}
-
-pub fn plan_delete_routing(board: &Board, request: &Value) -> Plan {
-    let mut plan = Plan::default();
-    let net = s(request, "net").unwrap_or("");
-    let layer = s(request, "layer");
-    let vias = request
-        .get("include_vias")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let mut uuids: Vec<&str> = board
-        .tracks
-        .iter()
-        .filter(|t| t.net == net && layer.is_none_or(|l| t.layer == l))
-        .map(|t| t.uuid.as_str())
-        .collect();
-    let track_count = uuids.len();
-    if vias && layer.is_none() {
-        uuids.extend(
-            board
-                .vias
-                .iter()
-                .filter(|v| v.net == net)
-                .map(|v| v.uuid.as_str()),
-        );
-    }
-    uuids.retain(|u| !u.is_empty());
-    if uuids.is_empty() {
-        plan.errors.push(format!(
-            "Net {net:?} has no tracks or vias to remove{}.",
-            layer.map_or(String::new(), |l| format!(" on {l}"))
-        ));
-        return plan;
-    }
-    plan.ops.push(json!({ "op": "delete", "uuids": uuids }));
-    plan.summary = format!(
-        "Remove {track_count} track segments and {} vias from {net}",
-        uuids.len() - track_count
-    );
-    plan
 }
 
 pub fn plan_lock(board: &Board, request: &Value) -> Plan {
@@ -586,9 +402,9 @@ pub fn plan(board: &Board, request: &Value) -> Plan {
     let mut p = match s(request, "kind") {
         Some("move") => plan_moves(board, request),
         Some("arrange") => plan_arrange(board, request),
-        Some("tracks") => plan_tracks(board, request),
-        Some("via") => plan_via(board, request),
-        Some("delete_routing") => plan_delete_routing(board, request),
+        Some("tracks") => tracks::plan_routes(board, request),
+        Some("via") => tracks::plan_via(board, request),
+        Some("delete_routing") => tracks::plan_delete(board, request),
         Some("lock") => plan_lock(board, request),
         Some("add_zone") => zone::plan_add(board, request),
         Some("edit_zone") => zone::plan_edit(board, request),
@@ -730,7 +546,13 @@ mod tests {
     fn delete_routing_collects_tracks_and_vias() {
         let p = plan(&board(), &json!({"kind": "delete_routing", "net": "B"}));
         assert_eq!(p.ops[0]["uuids"], json!(["t1", "v1"]));
-        assert_eq!(p.to_json()["preview"], json!(["delete 2 items"]));
+        assert_eq!(
+            p.to_json()["preview"],
+            json!([
+                "delete the B track from (11, 10) to (15, 10) on F.Cu",
+                "delete the B via at (15, 10)"
+            ])
+        );
         let none = plan(&board(), &json!({"kind": "delete_routing", "net": "A"}));
         assert!(!none.errors.is_empty());
     }
@@ -739,7 +561,7 @@ mod tests {
     fn via_rejects_bad_drill() {
         let p = plan(
             &board(),
-            &json!({"kind": "via", "net": "B", "x_mm": 15, "y_mm": 12, "diameter_mm": 0.3, "drill_mm": 0.4}),
+            &json!({"kind": "via", "net": "B", "x_mm": 18, "y_mm": 12, "diameter_mm": 0.3, "drill_mm": 0.4}),
         );
         assert!(!p.errors.is_empty());
     }

@@ -202,6 +202,10 @@ def apply_ops(board: Any, ops: list[dict[str, Any]]) -> dict[str, int]:
 
     for op in ops:
         if op["op"] == "delete":
+            # KiCad skips ids it does not know without saying so.
+            here = {i.id.value for i in board.get_items_by_id([KIID(value=u) for u in op["uuids"]])}
+            if not here.issuperset(op["uuids"]):
+                raise RuntimeError("the items to delete are no longer on the board. Read it again and retry.")
             board.remove_items_by_id([KIID(value=u) for u in op["uuids"]])
             done["deleted"] += len(op["uuids"])
 

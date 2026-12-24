@@ -2,22 +2,24 @@
 //! fits inside it.
 
 use std::collections::BTreeSet;
+use std::f64::consts::TAU;
 
 use serde_json::{json, Value};
 
-use crate::board::{BBox, Board, EdgeItem};
+use crate::board::{circle, BBox, Board, EdgeItem};
 use crate::edit::{f, nm, Plan};
 use crate::rules::Rules;
 use crate::table::num;
 use crate::views::names;
-use crate::zone::crosses_itself;
 
 type Pt = (f64, f64);
 
 /// Ends of outline lines this close belong together, in mm.
 const JOIN_MM: f64 = 0.01;
 /// Straight pieces that stand in for a rounded corner in the checks.
-const ARC_STEPS: usize = 12;
+const ARC_STEPS: usize = 32;
+/// A rounded corner that bulges less than this stays sharp, in mm.
+const FLAT_MM: f64 = 0.0001;
 /// Where a new outline starts on an empty sheet.
 const ORIGIN: Pt = (100.0, 100.0);
 
@@ -52,6 +54,16 @@ fn between((a, b): (Pt, Pt), (c, d): (Pt, Pt)) -> f64 {
 struct Shape(Vec<(Pt, Pt)>);
 
 impl Shape {
+    /// Whether parts of the edge that are not neighbours cross or touch.
+    fn touches_itself(&self) -> bool {
+        let n = self.0.len();
+        (0..n).any(|i| {
+            (i + 2..n)
+                .filter(|j| (j + 1) % n != i)
+                .any(|j| between(self.0[i], self.0[j]) < 1e-6)
+        })
+    }
+
     fn contains(&self, p: Pt) -> bool {
         self.0.iter().fold(false, |inside, &(a, b)| {
             let crosses =
@@ -87,8 +99,14 @@ fn draw(corners: &[Pt], radius: f64, width: f64) -> Result<(Vec<Value>, Shape), 
         let unit = |q: Pt| ((q.0 - p.0) / dist(p, q), (q.1 - p.1) / dist(p, q));
         let (u, v) = (unit(a), unit(b));
         let half = (u.0 * v.0 + u.1 * v.1).clamp(-1.0, 1.0).acos() / 2.0;
-        let straight = (std::f64::consts::FRAC_PI_2 - half).abs() < 1e-6;
-        if radius == 0.0 || straight {
+        if half < 1e-4 {
+            return Err(format!(
+                "The outline doubles back on itself at {}, {}.",
+                num(p.0),
+                num(p.1)
+            ));
+        }
+        if radius * (1.0 - half.sin()) < FLAT_MM {
             arcs.push([p; 3]);
             cut.push(0.0);
             continue;
@@ -125,20 +143,24 @@ fn draw(corners: &[Pt], radius: f64, width: f64) -> Result<(Vec<Value>, Shape), 
             pieces.push((end, next));
         }
     }
-    Ok((ops, Shape(pieces)))
+    let shape = Shape(pieces);
+    if shape.touches_itself() {
+        return Err("The outline crosses or touches itself.".into());
+    }
+    Ok((ops, shape))
 }
 
-/// Straight pieces along the arc through three points, the middle one halfway.
+/// Straight pieces along the arc through three points.
 fn flatten(start: Pt, mid: Pt, end: Pt) -> Vec<(Pt, Pt)> {
-    let chord = ((start.0 + end.0) / 2.0, (start.1 + end.1) / 2.0);
-    let (half, rise) = (dist(start, end) / 2.0, dist(chord, mid));
-    let r = (half * half + rise * rise) / (2.0 * rise);
-    let k = r / rise;
-    let c = (mid.0 + (chord.0 - mid.0) * k, mid.1 + (chord.1 - mid.1) * k);
+    let Some((c, r)) = circle(start, mid, end) else {
+        return vec![(start, end)];
+    };
     let angle = |p: Pt| (p.1 - c.1).atan2(p.0 - c.0);
-    let (from, mut sweep) = (angle(start), angle(end) - angle(start));
-    if sweep.abs() > std::f64::consts::PI {
-        sweep -= sweep.signum() * std::f64::consts::TAU;
+    let from = angle(start);
+    let turn = |p: Pt| (angle(p) - from).rem_euclid(TAU);
+    let mut sweep = turn(end);
+    if turn(mid) > sweep {
+        sweep -= TAU; // the arc goes the other way round
     }
     let at = |i: usize| {
         if i == 0 {
@@ -151,6 +173,18 @@ fn flatten(start: Pt, mid: Pt, end: Pt) -> Vec<(Pt, Pt)> {
         (c.0 + r * a.cos(), c.1 + r * a.sin())
     };
     (0..ARC_STEPS).map(|i| (at(i), at(i + 1))).collect()
+}
+
+/// Whether the items form one closed line: every end meets exactly one other end.
+fn closed(items: &[&EdgeItem]) -> bool {
+    let ends: Vec<Pt> = items.iter().filter_map(|i| i.ends).flatten().collect();
+    if ends.is_empty() {
+        return items.len() == 1; // a rectangle, circle or polygon
+    }
+    ends.len() == 2 * items.len()
+        && ends
+            .iter()
+            .all(|p| ends.iter().filter(|q| dist(*p, **q) <= JOIN_MM).count() == 2)
 }
 
 /// Splits the drawn items into closed shapes by their touching ends.
@@ -181,6 +215,15 @@ fn extent(items: &[&EdgeItem]) -> Option<BBox> {
     out
 }
 
+fn box_corners(b: &BBox) -> [Pt; 4] {
+    [
+        (b.min_x, b.min_y),
+        (b.max_x, b.min_y),
+        (b.max_x, b.max_y),
+        (b.min_x, b.max_y),
+    ]
+}
+
 fn size(b: &BBox) -> String {
     format!("{} x {} mm", num(b.width()), num(b.height()))
 }
@@ -190,6 +233,9 @@ fn corners(board: &Board, request: &Value) -> Result<Vec<Pt>, String> {
     if let Some(points) = request.get("points").and_then(Value::as_array) {
         if f(request, "width_mm").or(f(request, "height_mm")).is_some() {
             return Err("Give points or a width and height, not both.".into());
+        }
+        if f(request, "x_mm").or(f(request, "y_mm")).is_some() {
+            return Err("Points are board positions, so leave out x_mm and y_mm.".into());
         }
         let mut out: Vec<Pt> = Vec::new();
         for p in points {
@@ -212,9 +258,6 @@ fn corners(board: &Board, request: &Value) -> Result<Vec<Pt>, String> {
         if out.len() < 3 || area.abs() < 0.01 {
             return Err("An outline needs at least three points that enclose an area.".into());
         }
-        if crosses_itself(&out) {
-            return Err("The outline crosses itself.".into());
-        }
         return Ok(out);
     }
     let (Some(w), Some(h)) = (f(request, "width_mm"), f(request, "height_mm")) else {
@@ -228,8 +271,16 @@ fn corners(board: &Board, request: &Value) -> Result<Vec<Pt>, String> {
     Ok(vec![(x, y), (x + w, y), (x + w, y + h), (x, y + h)])
 }
 
-pub fn plan(board: &Board, rules: &Rules, request: &Value) -> Plan {
+/// `live` says that the board came from KiCad just now and not from the saved file.
+pub fn plan(board: &Board, rules: &Rules, live: bool, request: &Value) -> Plan {
     let mut plan = Plan::default();
+    if !live {
+        plan.errors.push(
+            "KiCad did not send the live board, so its present outline is not known. Try again."
+                .into(),
+        );
+        return plan;
+    }
     if let Err(e) = fill(board, rules, request, &mut plan) {
         plan.errors.push(e);
         plan.ops.clear();
@@ -275,6 +326,12 @@ fn fill(board: &Board, rules: &Rules, request: &Value, plan: &mut Plan) -> Resul
         if groups.iter().any(|g| extent(g).is_none_or(|b| !inside(&b))) {
             return Err("Edge.Cuts holds several separate shapes, so it is not clear which one is the outline. Ask the user to tidy it in KiCad.".into());
         }
+        // A leftover piece of a broken outline must not pass for a cut-out.
+        let same = |b: BBox| b.width() * b.height() > 0.999 * old.width() * old.height();
+        let broken = |g: &Vec<&EdgeItem>| !closed(g) || extent(g).is_none_or(same);
+        if !groups.is_empty() && (!closed(&outer) || groups.iter().any(broken)) {
+            return Err("The present outline or a cut-out in it is not one closed line, or is drawn twice. Ask the user to tidy Edge.Cuts in KiCad.".into());
+        }
         if request["replace"] != true {
             return Err(format!(
                 "The board already has an outline of {} at {}, {}. Set replace=true to replace it.",
@@ -297,19 +354,13 @@ fn fill(board: &Board, rules: &Rules, request: &Value, plan: &mut Plan) -> Resul
                 groups.len()
             ));
             let lost = groups.iter().filter_map(|g| extent(g)).filter(|b| {
-                [
-                    (b.min_x, b.min_y),
-                    (b.max_x, b.min_y),
-                    (b.max_x, b.max_y),
-                    (b.min_x, b.max_y),
-                ]
-                .iter()
-                .any(|p| !shape.contains(*p))
+                let c = box_corners(b);
+                (0..4).any(|i| shape.gap((c[i], c[(i + 1) % 4]), 0.0).is_none())
             });
             let lost = lost.count();
             if lost > 0 {
                 plan.warnings.push(format!(
-                    "{lost} of them reach outside the new outline. Have the user move or delete them in KiCad."
+                    "{lost} of them reach the new edge or lie outside it. Have the user check them in KiCad."
                 ));
             }
         }
@@ -335,6 +386,12 @@ fn fill(board: &Board, rules: &Rules, request: &Value, plan: &mut Plan) -> Resul
     }
     plan.ops.extend(ops);
     check(board, &shape, rules.edge_clearance(), plan);
+    if rules.custom_edge() {
+        plan.warnings.push(
+            "The project has custom edge clearance rules, which are not applied here. Use run_drc afterwards."
+                .into(),
+        );
+    }
     plan.summary = format!(
         "{verb} {} outline from {}, {} to {}, {}{}",
         size(&new),
@@ -354,6 +411,7 @@ fn fill(board: &Board, rules: &Rules, request: &Value, plan: &mut Plan) -> Resul
 /// Warns about copper outside the shape or too close to its edge.
 fn check(board: &Board, shape: &Shape, clearance: f64, plan: &mut Plan) {
     let (mut out, mut near) = (BTreeSet::new(), BTreeSet::new());
+    let mut over = BTreeSet::new();
     let mut note = |what: String, gap: Option<f64>| match gap {
         None => {
             out.insert(what);
@@ -366,6 +424,12 @@ fn check(board: &Board, shape: &Shape, clearance: f64, plan: &mut Plan) {
     for part in &board.footprints {
         if part.pads.is_empty() && !shape.contains((part.x, part.y)) {
             note(part.reference.clone(), None);
+        }
+        if let Some(body) = part.courtyard_at((part.x, part.y), part.rotation) {
+            let c = box_corners(&body);
+            if (0..4).any(|i| shape.gap((c[i], c[(i + 1) % 4]), 0.0).is_none()) {
+                over.insert(part.reference.clone());
+            }
         }
         for pad in &part.pads {
             let (hx, hy) = (pad.size.0 / 2.0, pad.size.1 / 2.0);
@@ -380,10 +444,13 @@ fn check(board: &Board, shape: &Shape, clearance: f64, plan: &mut Plan) {
         }
     }
     for t in &board.tracks {
-        note(
-            format!("tracks of {}", t.net),
-            shape.gap((t.start, t.end), t.width),
-        );
+        let pieces = match t.mid {
+            Some(mid) => flatten(t.start, mid, t.end),
+            None => vec![(t.start, t.end)],
+        };
+        for piece in pieces {
+            note(format!("tracks of {}", t.net), shape.gap(piece, t.width));
+        }
     }
     for v in &board.vias {
         note(
@@ -392,6 +459,13 @@ fn check(board: &Board, shape: &Shape, clearance: f64, plan: &mut Plan) {
         );
     }
     let near: Vec<&String> = near.difference(&out).collect();
+    let over: Vec<&String> = over.difference(&out).collect();
+    if !over.is_empty() {
+        plan.warnings.push(format!(
+            "The courtyard reaches over the new edge, which is normal only for edge connectors: {}.",
+            names(&over)
+        ));
+    }
     let out: Vec<&String> = out.iter().collect();
     if !out.is_empty() {
         plan.warnings.push(format!(
@@ -443,7 +517,7 @@ mod tests {
     }
 
     fn run(b: &Board, request: Value) -> Plan {
-        plan(b, &Rules::default(), &request)
+        plan(b, &Rules::default(), true, &request)
     }
 
     #[test]
@@ -567,7 +641,7 @@ mod tests {
             ["1 cut-outs inside the outline stay as they are."]
         );
         let small = ask(json!({"replace": true, "width_mm": 12}));
-        assert!(small.warnings.iter().any(|w| w.contains("reach outside")));
+        assert!(small.warnings.iter().any(|w| w.contains("lie outside")));
     }
 
     #[test]
@@ -586,9 +660,92 @@ mod tests {
             json!({"points": [[0, 0], [1, 0], [0, 0]]}),
             json!({"points": [[0, 0], [9, 9], [9, 0], [0, 9]]}),
             json!({"points": [[0, 0], [9, 9], [9, 0]], "width_mm": 4}),
+            json!({"points": [[0, 0], [9, 9], [9, 0]], "x_mm": 4}),
+            // Pinched at 10, 10.
+            json!({"points": [[0, 0], [10, 10], [20, 0], [20, 20], [10, 10], [0, 20]]}),
+            // A spike without width.
+            json!({"points": [[0, 0], [9, 0], [15, 0], [9, 0], [9, 9], [0, 9]]}),
             json!({"width_mm": 9, "height_mm": 9, "corner_radius_mm": -1}),
         ] {
             assert_eq!(run(&none, bad.clone()).errors.len(), 1, "{bad}");
         }
+    }
+    #[test]
+    fn broken_outlines_are_not_taken_for_cut_outs() {
+        let r = json!({"width_mm": 40, "height_mm": 40, "replace": true});
+        let c = [
+            (100.0, 100.0),
+            (130.0, 100.0),
+            (130.0, 130.0),
+            (100.0, 130.0),
+        ];
+        // Two L shapes with gaps at opposite corners.
+        let gaps = [
+            line("a", (100.1, 100.0), c[1]),
+            line("b", c[1], (130.0, 129.9)),
+            line("c", (129.9, 130.0), c[3]),
+            line("d", c[3], (100.0, 100.1)),
+        ];
+        let twice = square("a", 100.0, 100.0, 30.0)
+            + r#"(gr_rect (start 100 100) (end 130 130) (layer "Edge.Cuts") (uuid "r"))"#;
+        let stray = square("a", 100.0, 100.0, 30.0) + &line("s", (110.0, 110.0), (120.0, 115.0));
+        for edges in [gaps.concat(), twice, stray] {
+            let p = run(&board(&edges), r.clone());
+            assert!(p.errors[0].contains("tidy"), "{:?}", p.errors);
+            assert!(p.ops.is_empty());
+        }
+    }
+
+    #[test]
+    fn needs_the_live_board() {
+        let r = json!({"width_mm": 40, "height_mm": 40});
+        let p = plan(&board(""), &Rules::default(), false, &r);
+        assert!(p.errors[0].contains("live board") && p.ops.is_empty());
+    }
+
+    #[test]
+    fn a_nearly_straight_corner_gets_no_arc() {
+        let points = json!([
+            [100, 100],
+            [110, 100.0001],
+            [120, 100],
+            [120, 110],
+            [100, 110]
+        ]);
+        let p = run(&board(""), json!({"points": points, "corner_radius_mm": 1}));
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        let arcs = p.ops.iter().filter(|o| o["shape"] == "arc").count();
+        assert_eq!((arcs, p.ops.len()), (4, 9));
+    }
+
+    #[test]
+    fn checks_bodies_cut_outs_and_curved_tracks() {
+        let ask = |edges: &str, r: Value| run(&board(edges), r).warnings.join(" ");
+        let body = r#"(footprint "M" (layer "F.Cu") (at 105 107) (property "Reference" "U9")
+            (fp_rect (start -2 -2) (end 20 2) (layer "F.CrtYd"))
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "A")))"#;
+        let r = json!({"width_mm": 24, "height_mm": 20});
+        assert!(ask(body, r.clone()).contains("courtyard reaches over the new edge"));
+        assert!(!ask("", r).contains("courtyard"));
+
+        // The notch passes between the cut-out's corners.
+        let cut = square("a", 100.0, 100.0, 40.0)
+            + r#"(gr_rect (start 105 115) (end 125 125) (layer "Edge.Cuts") (uuid "c"))"#;
+        let notch = json!([
+            [100, 100],
+            [140, 100],
+            [140, 140],
+            [117, 140],
+            [117, 118],
+            [112, 118],
+            [112, 140],
+            [100, 140]
+        ]);
+        assert!(ask(&cut, json!({"points": notch, "replace": true})).contains("reach the new edge"));
+
+        // Only the curve leaves the board, not the straight line between its ends.
+        let arc = r#"(arc (start 101 108) (mid 101.5 101.5) (end 108 101) (width 0.2) (layer "F.Cu") (net "C") (uuid "t"))"#;
+        let round = json!({"width_mm": 40, "height_mm": 40, "corner_radius_mm": 8});
+        assert!(ask(arc, round).contains("tracks of C"));
     }
 }

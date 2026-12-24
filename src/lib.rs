@@ -175,7 +175,12 @@ impl PyDesign {
         match serde_json::from_str::<serde_json::Value>(request) {
             Ok(r) if r["kind"] == "outline" => {
                 let rules = rules::Rules::load(self.loaded.project_file.as_deref());
-                outline::plan(&self.loaded.design.board, &rules, &r)
+                outline::plan(
+                    &self.loaded.design.board,
+                    &rules,
+                    self.loaded.board_source == project::BoardSource::Live,
+                    &r,
+                )
                     .to_json()
                     .to_string()
             }

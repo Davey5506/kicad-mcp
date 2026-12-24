@@ -45,6 +45,8 @@ pub struct Track {
     pub layer: String,
     pub start: (f64, f64),
     pub end: (f64, f64),
+    /// A point along the curve, for an arc.
+    pub mid: Option<(f64, f64)>,
     pub width: f64,
 }
 
@@ -339,18 +341,25 @@ fn footprint(node: &Node, table: &HashMap<String, String>) -> Footprint {
     }
 }
 
-/// The outermost points of an arc's circle that lie on the arc itself.
-fn arc_extremes(s: (f64, f64), m: (f64, f64), e: (f64, f64)) -> Vec<(f64, f64)> {
+/// Centre and radius of the circle through three points. None when they lie on a line.
+pub(crate) fn circle(s: (f64, f64), m: (f64, f64), e: (f64, f64)) -> Option<((f64, f64), f64)> {
     let (bx, by, cx, cy) = (m.0 - s.0, m.1 - s.1, e.0 - s.0, e.1 - s.1);
     let d = 2.0 * (bx * cy - by * cx);
     if d.abs() < 1e-9 {
-        return Vec::new();
+        return None;
     }
     let (b, c) = (bx * bx + by * by, cx * cx + cy * cy);
     let (ux, uy) = ((cy * b - by * c) / d, (bx * c - cx * b) / d);
-    let (x, y, r) = (s.0 + ux, s.1 + uy, ux.hypot(uy));
+    Some(((s.0 + ux, s.1 + uy), ux.hypot(uy)))
+}
+
+/// The outermost points of an arc's circle that lie on the arc itself.
+fn arc_extremes(s: (f64, f64), m: (f64, f64), e: (f64, f64)) -> Vec<(f64, f64)> {
+    let Some(((x, y), r)) = circle(s, m, e) else {
+        return Vec::new();
+    };
     // The arc is the part of the circle on the middle point's side of the chord.
-    let side = |p: (f64, f64)| cx * (p.1 - s.1) - cy * (p.0 - s.0);
+    let side = |p: (f64, f64)| (e.0 - s.0) * (p.1 - s.1) - (e.1 - s.1) * (p.0 - s.0);
     [(x - r, y), (x + r, y), (x, y - r), (x, y + r)]
         .into_iter()
         .filter(|p| side(*p) * side(m) > 0.0)
@@ -464,6 +473,9 @@ pub fn parse_board(text: &str) -> Result<Board, sexpr::ParseError> {
                         layer: item.value("layer").unwrap_or("").to_string(),
                         start: s,
                         end: e,
+                        mid: item
+                            .child("mid")
+                            .and_then(|m| Some((m.arg_f64(0)?, m.arg_f64(1)?))),
                         width: item
                             .value("width")
                             .and_then(|w| w.parse().ok())

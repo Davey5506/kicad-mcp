@@ -78,6 +78,13 @@ impl Rules {
         f(&self.settings["rules"], "min_copper_edge_clearance").unwrap_or(EDGE_CLEARANCE_MM)
     }
 
+    /// Whether custom rules change how close copper may come to the edge.
+    pub fn custom_edge(&self) -> bool {
+        self.custom
+            .iter()
+            .any(|r| r.iter().flatten().any(|v| v.contains("edge_clearance")))
+    }
+
     /// The line width for the board outline, in mm.
     pub fn edge_width(&self) -> f64 {
         f(&self.settings["defaults"], "board_outline_line_width")
@@ -316,6 +323,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.len(), 1);
+        let edge = "(rule e (constraint edge_clearance (min 1mm)))";
+        for (text, found) in [(edge, true), ("(rule e (constraint disallow via))", false)] {
+            let r = Rules {
+                custom: custom(text).unwrap(),
+                ..Default::default()
+            };
+            assert_eq!(r.custom_edge(), found);
+        }
         let row: Vec<&str> = c[0].iter().map(|v| v.as_deref().unwrap()).collect();
         assert_eq!(
             row,

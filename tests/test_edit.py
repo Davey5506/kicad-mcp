@@ -130,7 +130,7 @@ def test_apply_ops_uses_kipy_types():
     from kipy.proto.board.board_types_pb2 import BoardLayer
 
     fp = _footprint("u1")
-    board = FakeBoard({"u1": fp})
+    board = FakeBoard({"u1": fp, "t1": _footprint("t1")})
     done = apply_ops(
         board,
         [
@@ -146,9 +146,17 @@ def test_apply_ops_uses_kipy_types():
     assert board.calls == [
         ("get", ["u1"]),
         ("update", 1),
+        ("get", ["t1"]),
         ("remove", ["t1"]),  # before the new copper, so a replaced track never overlaps
         ("create", ["Track", "Via"]),
     ]
+
+
+def test_apply_ops_stops_when_an_item_to_delete_is_gone():
+    board = FakeBoard({})
+    with pytest.raises(RuntimeError, match="no longer on the board"):
+        apply_ops(board, [{"op": "delete", "uuids": ["x"]}])
+    assert board.calls == [("get", ["x"])]
 
 
 def test_apply_ops_stops_when_a_part_is_gone():

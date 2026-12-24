@@ -40,6 +40,7 @@ what they draw. They have not been tried on Windows or with KiCad 9.
 | `list_components` | Parts with value, footprint and position, filtered by text or board area. |
 | `list_nets` | Nets with pin counts and copper, filtered by text or board area, or only those with no copper yet. |
 | `design_findings` | Schematic and board mismatches, by severity or text. |
+| `update_board_from_schematic` | Show what the board lacks from the schematic and open KiCad's update dialog, where you confirm it. |
 | `move_footprints` | Move, rotate or flip parts, by absolute position or by an offset. |
 | `arrange_footprints` | Lay parts out in a grid, row or column. |
 | `add_tracks` | Route a net as straight segments through given points. |
@@ -156,8 +157,8 @@ saved there. Afterwards use **File > Revert** in the editor to load the new
 version, before you change anything: saving first would overwrite the edit.
 
 Limits: new sub-sheets and buses cannot be drawn yet, though parts can be added
-to sub-sheets that exist. After a change, use **Tools > Update PCB from
-Schematic** in KiCad to bring it to the board.
+to sub-sheets that exist. To bring a change to the board, Claude opens
+KiCad's **Update PCB from Schematic** dialog and you click **Update PCB**.
 
 ## Install
 

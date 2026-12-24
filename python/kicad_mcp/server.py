@@ -45,6 +45,8 @@ KiCad. Use dry_run=true to show the user a plan and its warnings before a large
 change. Edits are not saved until `save_board` is called; ask the user first.
 `add_zone` pours copper such as a ground plane over the whole board unless points
 are given; look at `list_zones` first and change a zone that is already there.
+After a schematic change, `update_board_from_schematic` shows what the board lacks
+and opens KiCad's update dialog, where the user confirms it.
 After edits, `run_drc` checks the board with KiCad's own rules. `run_erc` checks
 the schematic and `export_fabrication` writes Gerbers, drill, placement, BOM and
 STEP files.
@@ -291,6 +293,38 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
             raise ToolError(f"KiCad refused the edit, so nothing was changed: {exc}") from exc
         _try_load(cache)
         result.update(applied=True, changed=done, undo="Ctrl+Z in KiCad undoes this as one step.")
+        return result
+
+    @server.tool(title="Update board from schematic", annotations=EDIT)
+    async def update_board_from_schematic(
+        open_dialog: bool = True, even_if_same: bool = False, limit: int = 50
+    ) -> dict[str, Any]:
+        """List what the live board lacks from the schematic (parts, footprints, values, nets) and
+        open KiCad's Update PCB from Schematic dialog. KiCad cannot run the update without the
+        user, who checks the list there and clicks Update PCB, then Close. Until it is closed,
+        tools cannot reach KiCad. Afterwards call this with open_dialog=false to confirm.
+        Other fields, such as the datasheet or do-not-populate, are not compared.
+        even_if_same: open the dialog although no difference was found."""
+        design = await asyncio.to_thread(cache.load)
+        found = design.board_updates(max(1, limit))
+        if found is None:
+            raise ToolError("No schematic was read, so there is nothing to update from. See design_snapshot.")
+        result = {**json.loads(found), "dialog_opened": False}
+        if not open_dialog or (result["up_to_date"] and not even_if_same):
+            return result
+        try:
+            await asyncio.to_thread(link.open_board_update)
+        except Exception as exc:
+            raise ToolError(
+                f"KiCad could not open the dialog: {exc}. Ask the user to run Tools > Update PCB from Schematic (F8)."
+            ) from exc
+        cache.forget()  # the user is about to change the board
+        result["dialog_opened"] = True
+        result["next"] = (
+            "Ask the user to check the list in KiCad, click Update PCB and then Close. If KiCad shows "
+            "an error instead, ask what it says. Then call this again with open_dialog=false. "
+            "This also opens the Schematic Editor; have the user close it before the next edit_schematic."
+        )
         return result
 
     @server.tool(title="Move footprints", annotations=EDIT)

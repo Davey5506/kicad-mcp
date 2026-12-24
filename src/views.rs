@@ -8,6 +8,7 @@ use crate::board::Pad;
 use crate::design::{natural, Design, Finding, Part, Severity};
 use crate::netlist::{Net, NetNode};
 use crate::project::Loaded;
+use crate::schfile;
 use crate::table::{num, table, Select};
 
 /// Longest finding the snapshot and part views show; `findings` gives all of it.
@@ -459,6 +460,60 @@ pub fn list_nets(d: &Design, select: &Select, unrouted: bool) -> Value {
         out["unconnected_pins_left_out"] = json!(unconnected);
     }
     out
+}
+
+/// Findings that KiCad's Update PCB from Schematic puts right.
+const UPDATE_FIXES: [&str; 7] = [
+    "missing_on_board",
+    "footprint_mismatch",
+    "net_mismatch",
+    "net_renamed",
+    "nets_joined_on_board",
+    "reference_mismatch",
+    "value_mismatch",
+];
+
+/// What the board lacks from the schematic, and what the user should know before updating it.
+/// None when no schematic was read.
+pub fn board_updates(l: &Loaded, limit: usize) -> Option<Value> {
+    let d = &l.design;
+    d.netlist.as_ref()?;
+    let of = |kinds: &[&str]| -> Vec<&Finding> {
+        d.findings
+            .iter()
+            .filter(|f| kinds.contains(&f.kind))
+            .collect()
+    };
+    let changes = of(&UPDATE_FIXES);
+    let up_to_date = changes.is_empty();
+    let has = |kind: &str| changes.iter().any(|f| f.kind == kind);
+    let mut notes: Vec<String> = of(&["no_footprint", "extra_on_board"])
+        .iter()
+        .map(|f| f.message.clone())
+        .collect();
+    if d.findings.iter().any(|f| f.kind == "extra_on_board") {
+        notes.push("KiCad leaves parts that are not in the schematic unless its option to delete them is ticked.".into());
+    }
+    if has("footprint_mismatch") {
+        notes.push(
+            "Footprints are only swapped if KiCad's option to replace footprints is ticked.".into(),
+        );
+    }
+    if has("missing_on_board") {
+        notes.push("New parts hang on the cursor when the dialog closes. Click beside the board to drop them, then place them.".into());
+    }
+    if !up_to_date && l.schematic_file.as_deref().is_some_and(schfile::is_open) {
+        notes.push("KiCad has the schematic loaded, and updates from that copy. If edit_schematic changed the file since, use File > Revert in the Schematic Editor first.".into());
+    }
+    let rows = changes
+        .iter()
+        .map(|f| vec![json!(f.message), json!(f.kind)])
+        .collect();
+    Some(json!({
+        "up_to_date": up_to_date,
+        "changes": table(&["message", "kind"], rows, limit),
+        "notes": notes,
+    }))
 }
 
 pub fn findings(d: &Design, severity: Option<&str>, select: &Select) -> Value {

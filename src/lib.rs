@@ -140,6 +140,11 @@ impl PyDesign {
         views::list_nets(&self.loaded.design, &select, unrouted).to_string()
     }
 
+    #[pyo3(signature = (limit = 50))]
+    fn board_updates(&self, limit: usize) -> Option<String> {
+        views::board_updates(&self.loaded, limit).map(|v| v.to_string())
+    }
+
     #[pyo3(signature = (net = None, area = None, limit = 50))]
     fn list_zones(&self, net: Option<&str>, area: Option<Area>, limit: usize) -> String {
         let select = Select::new("", area, limit);

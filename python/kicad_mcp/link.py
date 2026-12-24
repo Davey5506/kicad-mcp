@@ -51,6 +51,8 @@ class Link(Protocol):
 
     def refill_zones(self) -> None: ...
 
+    def open_board_update(self) -> None: ...
+
     def save_board(self) -> None: ...
 
     def kicad_cli(self) -> str: ...
@@ -318,6 +320,22 @@ class KiCadLink:
 
     def refill_zones(self) -> None:
         self._board().refill_zones(block=True, max_poll_seconds=120.0)
+
+    def open_board_update(self) -> None:
+        """Opens KiCad's Update PCB from Schematic dialog. KiCad does not answer until the
+        user closes it, so running out of time means that it is open."""
+        from kipy.errors import ConnectionError as NoReply
+        from kipy.proto.common.commands.editor_commands_pb2 import RunActionStatus
+
+        try:
+            reply = self._connect().run_action("common.Control.updatePcbFromSchematic")
+        except NoReply as exc:
+            self._kicad = None  # the late answer must not reach the next request
+            if "receiving reply" in str(exc) and "Timed out" in str(exc):
+                return
+            raise
+        if reply.status != RunActionStatus.RAS_OK:
+            raise RuntimeError("this KiCad has no such command")
 
     def save_board(self) -> None:
         self._board().save()

@@ -173,6 +173,8 @@ struct Pad {
     size: (f64, f64),
     /// Width and height of the hole; the same for a round one.
     hole: Option<(f64, f64)>,
+    /// How far the copper is moved off the hole.
+    offset: (f64, f64),
     layers: Vec<String>,
     /// Copper that differs per layer or is drawn as a free shape.
     special: bool,
@@ -192,6 +194,7 @@ impl Pad {
             shape,
             at: n.at().unwrap_or_default(),
             size: pair(n.child("size")),
+            offset: pair(n.child("drill").and_then(|d| d.child("offset"))),
             hole: n.child("drill").and_then(|d| {
                 if d.arg(0) == Some("oval") {
                     let w = d.arg_f64(1)?;
@@ -208,6 +211,14 @@ impl Pad {
                 })
                 .unwrap_or_default(),
         }
+    }
+
+    /// The narrowest copper beside the hole, below zero where the hole cuts the edge.
+    fn ring(&self) -> Option<f64> {
+        let h = self.hole?;
+        let x = (self.size.0 - h.0) / 2.0 - self.offset.0.abs();
+        let y = (self.size.1 - h.1) / 2.0 - self.offset.1.abs();
+        Some(x.min(y))
     }
 
     fn row(&self) -> Vec<Value> {
@@ -273,10 +284,9 @@ fn hole_notes(pads: &[Pad], rules: &Rules) -> Vec<String> {
     }
     if let Some(min) = rules.minimum("min_via_annular_width") {
         let thin = |p: &&Pad| {
-            let ring = p.hole.map(|h| (p.size.0 - h.0).min(p.size.1 - h.1) / 2.0);
             p.kind == "thru_hole"
                 && !p.special
-                && ring.is_some_and(|r| r < min - SAME_MM)
+                && p.ring().is_some_and(|r| r < min - SAME_MM)
                 && !covered(p, pads)
         };
         let thin = pads.iter().filter(thin).count();
@@ -441,9 +451,9 @@ fn change(text: &str, name: &str, changes: &[Value]) -> Result<(String, Vec<Stri
         }
         if let (Some(h), true) = (pad.hole, pad.kind == "thru_hole" && !pad.special) {
             let changed = pad.hole != old.hole || pad.size != old.size;
-            if changed && h.0.max(h.1) >= pad.size.0.min(pad.size.1) {
+            if changed && pad.ring().is_some_and(|r| r <= 0.0) {
                 return Err(format!(
-                    "A {} mm hole leaves no copper on pad {}, which is {} x {} mm. Give a larger new_size_mm too.",
+                    "A {} mm hole leaves no copper on a side of pad {}, which is {} x {} mm. Give a larger new_size_mm too.",
                     num(h.0), pad.name, num(pad.size.0), num(pad.size.1)
                 ));
             }
@@ -843,6 +853,10 @@ mod tests {
         assert!(hole_notes(&via(0.2), &none)[0].contains("0.3 mm minimum"));
         assert!(hole_notes(&via(0.3), &none).is_empty());
         assert!(hole_notes(&via(0.5), &none)[0].contains("ring narrower"));
+        let mut off = via(0.3);
+        assert!(hole_notes(&off, &none).is_empty());
+        off[0].offset = (0.1, 0.0);
+        assert!(hole_notes(&off, &none)[0].contains("ring narrower"));
         // An exposed pad around the hole is copper too.
         let mut covered = via(0.5);
         covered.extend(p(

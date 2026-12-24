@@ -113,6 +113,8 @@ pub struct Want<'a> {
     pub nets: Vec<Option<usize>>,
     pub at: Option<Pt>,
     pub turn: Option<Turn>,
+    /// Goes in a row below this area, whatever it connects to.
+    pub below: Option<Rect>,
 }
 
 /// A net as placement sees it.
@@ -131,6 +133,16 @@ pub struct Spot {
     pub bodies: Vec<Rect>,
     /// Each pin's net, position and the way a wire leaves it.
     pub pins: Vec<(Option<usize>, Pt, Dir)>,
+}
+
+impl Spot {
+    /// A place that is taken by something without pins.
+    pub fn of(area: Rect) -> Spot {
+        Spot {
+            bodies: vec![area],
+            pins: Vec::new(),
+        }
+    }
 }
 
 pub struct Placer {
@@ -176,6 +188,14 @@ fn lane(at: Pt, out: Dir) -> Rect {
             r: r.r + GRID / 2,
             ..r
         }
+    }
+}
+
+/// Where a row of parts below an area starts, with room for power symbols in between.
+fn row_below(e: Rect) -> Rect {
+    Rect {
+        t: e.b + 9 * GRID,
+        ..e
     }
 }
 
@@ -229,10 +249,6 @@ impl Placer {
         }
     }
 
-    pub fn into_spots(self) -> Vec<Spot> {
-        self.spots
-    }
-
     pub fn block(mut self) -> Placer {
         self.block = true;
         self
@@ -240,6 +256,11 @@ impl Placer {
 
     /// The area of all parts with their labels and power symbols.
     pub fn reach(&self) -> Option<Rect> {
+        bounds(self.room())
+    }
+
+    /// What the parts take up, with room for their labels and power symbols.
+    pub fn room(&self) -> Vec<Rect> {
         let fronts = self
             .spots
             .iter()
@@ -254,7 +275,8 @@ impl Placer {
                 let far = (at.0 + out.0 * long * GRID, at.1 + out.1 * long * GRID);
                 Some(self.front(*n, *at, *out).union(Rect::of(*at, far)))
             });
-        bounds(self.extent().into_iter().chain(fronts))
+        let bodies = self.spots.iter().flat_map(|s| s.bodies.iter().copied());
+        bodies.chain(fronts).collect()
     }
 
     fn signal(&self, net: Option<usize>) -> Option<usize> {
@@ -569,20 +591,17 @@ impl Placer {
                 break;
             };
             let w = wants[i];
-            let p = (links > 0)
+            let p = (links > 0 && w.below.is_none())
                 .then(|| self.beside(w))
                 .flatten()
-                .unwrap_or_else(|| self.apart(w, None));
+                .unwrap_or_else(|| self.apart(w, w.below.map(row_below)));
             self.take(&p);
             out[i] = Some((p.at, p.turn));
         }
-        let shelf = self.extent().filter(|_| !self.block).map(|e| Rect {
-            t: e.b + 9 * GRID,
-            ..e
-        });
+        let shelf = self.extent().filter(|_| !self.block).map(row_below);
         for (i, w) in wants.iter().enumerate() {
             if out[i].is_none() {
-                let p = self.apart(w, shelf);
+                let p = self.apart(w, w.below.map(row_below).or(shelf));
                 self.take(&p);
                 out[i] = Some((p.at, p.turn));
             }
@@ -617,6 +636,7 @@ mod tests {
             nets: nets.into_iter().map(Some).collect(),
             at: None,
             turn: None,
+            below: None,
         }
     }
 
@@ -667,6 +687,7 @@ mod tests {
             nets: (first..first + 6).map(Some).collect(),
             at: None,
             turn: None,
+            below: None,
         };
         let page = Rect::of((0, 0), (2_970_000, 2_100_000));
         let mut p = Placer::new(Vec::new(), vec![Net::default(); 9], page);

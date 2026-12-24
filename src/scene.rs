@@ -191,7 +191,7 @@ pub fn text_rect(at: Pt, text: &str, dir: Dir, centred: bool) -> Rect {
 }
 
 /// The box of free text on a sheet.
-fn note_rect(t: &Text) -> Rect {
+pub fn note_rect(t: &Text) -> Rect {
     let (dir, back) = match t.angle.rem_euclid(360) {
         90 | 270 => (UP, DOWN),
         _ => (RIGHT, LEFT),
@@ -199,11 +199,17 @@ fn note_rect(t: &Text) -> Rect {
     let way = if t.justify < 0 { back } else { dir };
     let r = text_rect(t.at, &t.text, way, t.justify == 0);
     let far = |v: i64, from: i64| from + ((v - from) as f64 * t.scale) as i64;
-    Rect {
+    let r = Rect {
         l: far(r.l, t.at.0),
         t: far(r.t, t.at.1),
         r: far(r.r, t.at.0),
         b: far(r.b, t.at.1),
+    };
+    let side = i64::from(t.vertical);
+    if dir == UP {
+        r.shift((side * r.width() / 2, 0))
+    } else {
+        r.shift((0, side * r.height() / 2))
     }
 }
 

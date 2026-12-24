@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::sexpr::{self, Node};
+use crate::zone::Zone;
 
 #[derive(Debug, Clone)]
 pub struct Pad {
@@ -175,6 +176,7 @@ pub struct Board {
     pub track_count: usize,
     pub via_count: usize,
     pub zone_count: usize,
+    pub zones: Vec<Zone>,
     pub outline: Option<BBox>,
     pub outline_items: usize,
 }
@@ -466,25 +468,13 @@ pub fn parse_board(text: &str) -> Result<Board, sexpr::ParseError> {
             }
             Some("zone") => {
                 b.zone_count += 1;
-                let mut layers: Vec<String> = item
-                    .value("layer")
-                    .map(str::to_string)
-                    .into_iter()
-                    .collect();
-                if let Some(ls) = item.child("layers") {
-                    layers.extend(
-                        ls.as_list()
-                            .iter()
-                            .skip(1)
-                            .filter_map(Node::as_atom)
-                            .map(str::to_string),
-                    );
-                }
+                let zone = Zone::read(item, net_name(item, &table), &b.copper_layers);
                 b.copper
-                    .entry(net_name(item, &table))
+                    .entry(zone.net.clone())
                     .or_default()
                     .zone_layers
-                    .extend(layers);
+                    .extend(zone.layers.iter().cloned());
+                b.zones.push(zone);
             }
             Some(h) if h.starts_with("gr_") && add_outline(item, &mut b.outline) => {
                 b.outline_items += 1;

@@ -26,6 +26,7 @@ pub mod status;
 pub mod symlib;
 pub mod table;
 pub mod views;
+pub mod zone;
 
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -137,6 +138,12 @@ impl PyDesign {
     fn list_nets(&self, filter: &str, area: Option<Area>, unrouted: bool, limit: usize) -> String {
         let select = Select::new(filter, area, limit);
         views::list_nets(&self.loaded.design, &select, unrouted).to_string()
+    }
+
+    #[pyo3(signature = (net = None, area = None, limit = 50))]
+    fn list_zones(&self, net: Option<&str>, area: Option<Area>, limit: usize) -> String {
+        let select = Select::new("", area, limit);
+        zone::list(&self.loaded.design.board, net, &select).to_string()
     }
 
     /// Plans an edit against the board this design was read from. Takes and

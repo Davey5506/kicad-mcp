@@ -46,6 +46,10 @@ what they draw. They have not been tried on Windows or with KiCad 9.
 | `add_via` | Add a through via on a net. |
 | `delete_routing` | Remove a net's tracks (one layer or all) and its vias. |
 | `set_locked` | Lock or unlock parts. |
+| `list_zones` | Copper zones and rule areas: settings, outline and how many pieces each layer is filled in. |
+| `add_zone` | Pour copper for a net on one or more layers, over the whole board or inside given points. |
+| `edit_zone` | Change a zone's net, layers, outline, clearance, thermal reliefs, priority or name. |
+| `delete_zone` | Remove one zone. |
 | `refill_zones` | Refill every copper zone. |
 | `install_autorouter` | Download KiCadRoutingTools and the Python packages it needs. Claude asks first. |
 | `autoroute` | Start routing a copy of the board. Parts and locked tracks stay where they are. |

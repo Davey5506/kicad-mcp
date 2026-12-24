@@ -62,37 +62,53 @@ def _layer(name: str) -> int:
     return BoardLayer.Value("BL_" + name.replace(".", "_"))
 
 
+def _set_zone(z: Any, op: dict[str, Any]) -> None:
+    """Puts the settings an op holds into a zone and leaves the rest as they are."""
+    from kipy.geometry import PolygonWithHoles, PolyLineNode
+    from kipy.proto.board.board_types_pb2 import ZoneConnectionStyle
+
+    given = {key: value for key, value in op.items() if value is not None}
+    if "name" in given:
+        z.name = given["name"]
+    if "layers" in given:
+        z.layers = [_layer(name) for name in given["layers"]]
+    if "points" in given:
+        outline = PolygonWithHoles()
+        for x, y in given["points"]:
+            outline.outline.append(PolyLineNode.from_xy(x, y))
+        outline.outline.closed = True
+        z.outline = outline
+    if z.is_rule_area():
+        return
+    copper = z.proto.copper_settings
+    if "net" in given:
+        copper.net.Clear()  # an old net code must not outlive its name
+        copper.net.name = given["net"]
+    if "connection" in given:
+        copper.connection.zone_connection = ZoneConnectionStyle.Value(given["connection"])
+    if "priority" in given:
+        z.priority = given["priority"]
+    if "clearance_nm" in given:
+        z.clearance = given["clearance_nm"]
+    if "min_thickness_nm" in given:
+        z.min_thickness = given["min_thickness_nm"]
+    if "thermal_gap_nm" in given:
+        copper.connection.thermal_spokes.gap.value_nm = given["thermal_gap_nm"]
+    if "thermal_width_nm" in given:
+        copper.connection.thermal_spokes.width.value_nm = given["thermal_width_nm"]
+
+
 def _zone(op: dict[str, Any]) -> Any:
     from kipy.board_types import Zone
-    from kipy.geometry import PolygonWithHoles, PolyLineNode
-    from kipy.proto.board.board_types_pb2 import ZoneConnectionStyle, ZoneType
+    from kipy.proto.board.board_types_pb2 import ZoneType
 
     z = Zone()
-    z.name = op["name"]
-    z.layers = [_layer(name) for name in op["layers"]]
-    outline = PolygonWithHoles()
-    for x, y in op["points"]:
-        outline.outline.append(PolyLineNode.from_xy(x, y))
-    outline.outline.closed = True
-    z.outline = outline
     if op["keepout"] is not None:
         z.type = ZoneType.ZT_RULE_AREA
         z.proto.rule_area_settings.SetInParent()  # replaces the copper settings
         for name in op["keepout"]:
             setattr(z.proto.rule_area_settings, name, True)
-        return z
-    z.proto.copper_settings.net.name = op["net"]
-    z.proto.copper_settings.connection.zone_connection = ZoneConnectionStyle.Value(op["connection"])
-    z.priority = op["priority"]
-    if op["clearance_nm"] is not None:
-        z.clearance = op["clearance_nm"]
-    if op["min_thickness_nm"] is not None:
-        z.min_thickness = op["min_thickness_nm"]
-    spokes = z.proto.copper_settings.connection.thermal_spokes
-    if op["thermal_gap_nm"] is not None:
-        spokes.gap.value_nm = op["thermal_gap_nm"]
-    if op["thermal_width_nm"] is not None:
-        spokes.width.value_nm = op["thermal_width_nm"]
+    _set_zone(z, op)
     return z
 
 
@@ -119,7 +135,7 @@ def apply_ops(board: Any, ops: list[dict[str, Any]]) -> dict[str, int]:
 
     done = {"moved": 0, "flipped": 0, "tracks": 0, "vias": 0, "zones": 0, "deleted": 0, "locked": 0}
     by_id = {
-        op["uuid"]: op for op in ops if op["op"] in ("move", "lock")
+        op["uuid"]: op for op in ops if op["op"] in ("move", "lock", "edit_zone")
     }
     items = {}
     if by_id:
@@ -147,6 +163,11 @@ def apply_ops(board: Any, ops: list[dict[str, Any]]) -> dict[str, int]:
             item.locked = op["locked"]
             updated.append(item)
             done["locked"] += 1
+        elif kind == "edit_zone":
+            item = items[op["uuid"]]
+            _set_zone(item, op)
+            updated.append(item)
+            done["zones"] += 1
     if updated:
         board.update_items(updated)
 

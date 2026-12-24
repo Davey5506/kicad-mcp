@@ -13,7 +13,7 @@ use crate::board::{parse_board, Board, Track, Via};
 use crate::checks;
 use crate::edit::Plan;
 use crate::project::{self, Inputs};
-use crate::sexpr::{self, Node};
+use crate::sexpr;
 
 pub const VERSION: &str = "0.24.19";
 const URL: &str = "https://github.com/drandyhaas/KiCadRoutingTools/releases/download/v0.24.19/KiCadRoutingTools-0.24.19.zip";
@@ -216,82 +216,17 @@ fn difference<'a, T, K: Eq + Hash>(
     (gone, added)
 }
 
-fn length(z: &Node, name: &str) -> Option<i64> {
-    z.child(name)?.arg_f64(0).map(nm)
-}
-
 /// A zone's id and the edit that would draw it.
 type Zone = (String, Value);
 
 /// The board's zones and rule areas. Teardrops are left out: KiCad makes them itself.
-fn zones(text: &str) -> Result<Vec<Zone>, String> {
-    let root = sexpr::parse(text).map_err(|e| e.message)?;
-    let table: HashMap<&str, &str> = root
-        .children("net")
-        .filter_map(|n| Some((n.arg(0)?, n.arg(1)?)))
-        .collect();
-    let mut out = Vec::new();
-    for z in root.children("zone").filter(|z| {
-        z.child("attr")
-            .is_none_or(|a| a.child("teardrop").is_none())
-    }) {
-        let net = z
-            .value("net_name")
-            .or_else(|| z.value("net").map(|n| table.get(n).copied().unwrap_or(n)))
-            .unwrap_or("");
-        let layers: Vec<&str> = z
-            .value("layer")
-            .into_iter()
-            .chain(
-                z.child("layers")
-                    .map(Node::as_list)
-                    .unwrap_or_default()
-                    .iter()
-                    .skip(1)
-                    .filter_map(Node::as_atom),
-            )
-            .collect();
-        let Some(pts) = z.child("polygon").and_then(|p| p.child("pts")) else {
-            continue;
-        };
-        let points: Vec<[i64; 2]> = pts
-            .children("xy")
-            .filter_map(|p| Some([nm(p.arg_f64(0)?), nm(p.arg_f64(1)?)]))
-            .collect();
-        let fill = z.child("fill");
-        let connection = match z.value("connect_pads") {
-            Some("yes") => "ZCS_FULL",
-            Some("no") => "ZCS_NONE",
-            Some("thru_hole_only") => "ZCS_PTH_THERMAL",
-            _ => "ZCS_THERMAL",
-        };
-        // KiCad's names for what a rule area can forbid, in the file and over IPC.
-        let keepout = z.child("keepout").map(|k| {
-            [
-                ("copperpour", "keepout_copper"),
-                ("tracks", "keepout_tracks"),
-                ("vias", "keepout_vias"),
-                ("pads", "keepout_pads"),
-                ("footprints", "keepout_footprints"),
-            ]
-            .into_iter()
-            .filter(|(file, _)| k.value(file) == Some("not_allowed"))
-            .map(|(_, ipc)| ipc)
-            .collect::<Vec<_>>()
-        });
-        let edit = json!({
-            "op": "zone", "net": net, "layers": layers, "points": points,
-            "priority": z.value("priority").and_then(|p| p.parse::<i64>().ok()).unwrap_or(0),
-            "clearance_nm": z.child("connect_pads").and_then(|c| length(c, "clearance")),
-            "min_thickness_nm": length(z, "min_thickness"),
-            "thermal_gap_nm": fill.and_then(|f| length(f, "thermal_gap")),
-            "thermal_width_nm": fill.and_then(|f| length(f, "thermal_bridge_width")),
-            "connection": connection, "keepout": keepout, "name": z.value("name").unwrap_or(""),
-        });
-        let id = z.value("uuid").or_else(|| z.value("tstamp"));
-        out.push((id.unwrap_or("").to_string(), edit));
-    }
-    Ok(out)
+fn zones(board: &Board) -> Vec<Zone> {
+    board
+        .zones
+        .iter()
+        .filter(|z| !z.teardrop && !z.points.is_empty())
+        .map(|z| (z.uuid.clone(), z.op()))
+        .collect()
 }
 
 /// Zones are the same when the same edit would draw them.
@@ -345,7 +280,11 @@ pub fn plan(started: &str, live: &str, routed: &str) -> Result<Plan, String> {
     if !(a.is_empty() && b.is_empty() && c.is_empty() && d.is_empty()) {
         plan.errors.push(edited("tracks or vias changed".into()));
     }
-    let (started_zones, live_zones, routed_zones) = (zones(started)?, zones(live)?, zones(routed)?);
+    let (started_zones, live_zones, routed_zones) = (
+        zones(&started_board),
+        zones(&live_board),
+        zones(&routed_board),
+    );
     let (a, b) = difference(&started_zones, &live_zones, zone_key);
     if !(a.is_empty() && b.is_empty()) {
         plan.errors.push(edited("zones changed".into()));

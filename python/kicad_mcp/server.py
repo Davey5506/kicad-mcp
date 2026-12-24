@@ -38,10 +38,13 @@ is more: narrow the call with filter or area before raising limit. Ask for the
 part of a large board you are working on, not all of it.
 
 Edits (`move_footprints`, `arrange_footprints`, `add_tracks`, `add_via`,
-`delete_routing`, `set_locked`) work in millimetres on the live board. Each one
+`delete_routing`, `set_locked`, `add_zone`, `edit_zone`, `delete_zone`) work in
+millimetres on the live board. Each one
 is checked first and applied as a single step the user can undo with Ctrl+Z in
 KiCad. Use dry_run=true to show the user a plan and its warnings before a large
 change. Edits are not saved until `save_board` is called; ask the user first.
+`add_zone` pours copper such as a ground plane over the whole board unless points
+are given; look at `list_zones` first and change a zone that is already there.
 After edits, `run_drc` checks the board with KiCad's own rules. `run_erc` checks
 the schematic and `export_fabrication` writes Gerbers, drill, placement, BOM and
 STEP files.
@@ -72,8 +75,13 @@ DELETE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHin
 WRITE_FILES = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 
 CHECK_TIMEOUT_S = 900
+ZONE_SETTINGS = {
+    "zone", "net", "layers", "points", "clearance_mm", "min_thickness_mm", "thermal_gap_mm",
+    "thermal_width_mm", "pads", "priority", "name",
+}  # fmt: skip
 PICTURE_WIDTH = 1500
 
+Pads = Literal["thermal", "solid", "none", "thermal_for_through_hole"]
 Area = Annotated[
     tuple[float, float, float, float],
     Field(description="Only this rectangle of the board: [x1, y1, x2, y2] in mm"),
@@ -365,6 +373,73 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
     def set_locked(references: list[str], locked: bool = True, dry_run: bool = False) -> dict[str, Any]:
         """Lock footprints so they cannot be moved, or unlock them."""
         return edit({"kind": "lock", "references": references, "locked": locked}, dry_run)
+
+    @server.tool(title="List zones", annotations=READ_ONLY)
+    def list_zones(net: str | None = None, area: Area | None = None, limit: int = 50) -> dict[str, Any]:
+        """List copper zones (pours) and rule areas with their id, layers, clearance, other settings
+        and outline. filled: the separate pieces of copper on each layer and their total area, as
+        last filled; a net split into many pieces needs vias or a smaller clearance. If the count
+        looks wrong right after an edit, refill_zones once more: KiCad sometimes keeps loose islands.
+        net: only zones on this net. limit: most rows to return."""
+        return json.loads(cache.get().list_zones(net, area, max(1, limit)))
+
+    async def zone_edit(kind: str, settings: dict[str, Any], dry_run: bool) -> dict[str, Any]:
+        request = {"kind": kind, **{k: v for k, v in settings.items() if v is not None}}
+        result = await asyncio.to_thread(edit, request, dry_run)
+        if dry_run:
+            return result
+        try:
+            await asyncio.to_thread(link.refill_zones)
+        except Exception as exc:
+            result["warnings"].append(f"The zone is changed, but KiCad could not refill the zones: {exc}")
+        await asyncio.to_thread(_try_load, cache)
+        result["undo"] = "Ctrl+Z in KiCad. The refill may be an undo step of its own."
+        return result
+
+    @server.tool(title="Add zone", annotations=EDIT)
+    async def add_zone(
+        net: str,
+        layers: list[str],
+        points: list[tuple[float, float]] | None = None,
+        clearance_mm: float = 0.2,
+        min_thickness_mm: float = 0.25,
+        thermal_gap_mm: float = 0.25,
+        thermal_width_mm: float = 0.3,
+        pads: Pads = "thermal",
+        priority: int = 0,
+        name: str = "",
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Pour copper for a net on one or more layers, such as GND on ["F.Cu", "B.Cu"], and refill.
+        points: the corners as [x_mm, y_mm]; without them the zone covers the board outline's
+        rectangle, and KiCad keeps the copper inside the real edge. clearance_mm: gap to other
+        nets; KiCad uses the larger of this and the net's own rule. thermal_gap_mm and
+        thermal_width_mm: the gap and spokes around pads. priority: the higher zone wins an overlap."""
+        return await zone_edit("add_zone", {k: v for k, v in locals().items() if k in ZONE_SETTINGS}, dry_run)
+
+    @server.tool(title="Change zone", annotations=EDIT)
+    async def edit_zone(
+        zone: str,
+        net: str | None = None,
+        layers: list[str] | None = None,
+        points: list[tuple[float, float]] | None = None,
+        clearance_mm: float | None = None,
+        min_thickness_mm: float | None = None,
+        thermal_gap_mm: float | None = None,
+        thermal_width_mm: float | None = None,
+        pads: Pads | None = None,
+        priority: int | None = None,
+        name: str | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Change a zone's settings and refill; what you leave out stays as it is. zone: its id, the
+        start of the id, or its name, from list_zones. layers and points replace the old ones."""
+        return await zone_edit("edit_zone", {k: v for k, v in locals().items() if k in ZONE_SETTINGS}, dry_run)
+
+    @server.tool(title="Delete zone", annotations=DELETE)
+    async def delete_zone(zone: str, dry_run: bool = False) -> dict[str, Any]:
+        """Remove one zone or rule area. zone: its id, the start of the id, or its name, from list_zones."""
+        return await zone_edit("delete_zone", {"zone": zone}, dry_run)
 
     @server.tool(title="Refill zones", annotations=EDIT)
     async def refill_zones() -> dict[str, Any]:

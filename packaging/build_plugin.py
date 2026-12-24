@@ -29,6 +29,8 @@ def build(wheel_dir: Path, out_dir: Path) -> Path:
         raise SystemExit(f"The wheel version {full} needs a build id, such as {full}+g1234567.")
 
     metadata = json.loads((TEMPLATE / "metadata.json").read_text(encoding="utf-8"))
+    # version_epoch in the template is 1 because the numbering started again at
+    # 0.1.0 after 0.1.53: KiCad compares the epoch first, so it still updates.
     metadata["versions"][0]["version"] = version
 
     out_dir.mkdir(parents=True, exist_ok=True)

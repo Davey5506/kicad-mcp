@@ -310,7 +310,7 @@ to a GitHub release. The last part of the version is the number of the workflow
 run, such as `v0.1.57`. Pull requests run the same build without releasing.
 
 The last job sends the plugin to the Cloudflare Worker in `packaging/downloads`,
-which KiCad gets updates from. It keeps the 3 newest versions. The job signs in
+which KiCad gets updates from. It keeps the 30 newest versions. The job signs in
 with the identity token GitHub gives each run, so there is no password to renew.
 To change the Worker, edit `worker.mjs`, run
 `node --test packaging/downloads/worker.test.mjs` and deploy with

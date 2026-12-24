@@ -2,20 +2,25 @@
 //
 // KiCad cannot sign in anywhere, so the address holds a secret instead:
 //   GET /<LINK_KEY>/repository.json   the address to add in KiCad
-//   GET /<LINK_KEY>/packages.json     what repository.json points to
+//   GET /<LINK_KEY>/packages-<version>.json   what repository.json points to
 //   GET /<LINK_KEY>/kicad-mcp-plugin-<version>.zip
 // The Release workflow uploads with the identity token GitHub gives each run,
 // so there is no upload password to store or renew:
 //   PUT /upload/kicad-mcp-plugin-<version>.zip
-//   PUT /upload/release.json          written by packaging/build_release.py
+//   PUT /upload/release-<version>.json   written by packaging/build_release.py
 //
-// The files are in the KV namespace FILES. README.md tells how to deploy this.
+// The files are in the KV namespace FILES. KV can return an old value for a
+// minute after a write, so no key ever changes: every release has its own, and
+// the newest is looked up on each request. README.md tells how to deploy this.
 
 const ISSUER = "https://token.actions.githubusercontent.com";
 const AUDIENCE = "kicad-mcp-downloads";
 const REPOSITORY_ID = "1506091257"; // Davey5506/kicad-mcp; survives a rename
 const ZIP = /^kicad-mcp-plugin-(\d+\.\d+\.\d+)\.zip$/;
-const KEEP = 3; // plugin zips, so that a download under way can finish
+const RELEASE = /^release-(\d+\.\d+\.\d+)\.json$/;
+const PACKAGES = /^packages-(\d+\.\d+\.\d+)\.json$/;
+// Versions kept. A KiCad left open still asks for the one it saw at its start.
+const KEEP = 30;
 
 const text = (body, status) => new Response(body + "\n", { status });
 
@@ -36,50 +41,44 @@ async function download(env, name, base) {
     const zip = await env.FILES.get(name, "stream");
     return zip ? new Response(zip, { headers: { "content-type": "application/zip" } }) : text("Not found", 404);
   }
-  const release = await env.FILES.get("release.json", "json");
-  if (!release) return text("Not found", 404);
-  const { package: plugin, timestamp } = release;
-  if (name === "packages.json") {
-    const [version] = plugin.versions;
-    version.download_url = `${base}/${zipName(version.version)}`;
-    return Response.json({ packages: [plugin] });
-  }
   if (name === "repository.json") {
+    const [newest] = await versions(env);
+    if (!newest) return text("Not found", 404);
+    const { package: plugin, timestamp } = await env.FILES.get(`release-${newest}.json`, "json");
     return Response.json({
       $schema: "https://go.kicad.org/pcm/schemas/v1#/definitions/Repository",
       name: plugin.name,
       maintainer: plugin.author,
-      // KiCad reads packages.json again when the timestamp changes.
-      packages: { url: `${base}/packages.json`, update_timestamp: timestamp },
+      // KiCad reads the packages again when the timestamp changes.
+      packages: { url: `${base}/packages-${newest}.json`, update_timestamp: timestamp },
     });
   }
-  return text("Not found", 404);
+  const version = PACKAGES.exec(name)?.[1];
+  const release = version && (await env.FILES.get(`release-${version}.json`, "json"));
+  if (!release) return text("Not found", 404);
+  release.package.versions[0].download_url = `${base}/${zipName(version)}`;
+  return Response.json({ packages: [release.package] });
 }
 
 async function upload(request, env, name) {
   const refusal = await refuse(request.headers.get("authorization"));
   if (refusal) return text(refusal, 403);
 
-  if (ZIP.test(name)) {
-    await env.FILES.put(name, request.body);
-    return text("Stored", 200);
+  if (!ZIP.test(name) && !RELEASE.test(name)) return text("Not found", 404);
+  await env.FILES.put(name, request.body);
+  if (RELEASE.test(name)) {
+    for (const old of (await versions(env)).slice(KEEP)) {
+      await env.FILES.delete(`release-${old}.json`);
+      await env.FILES.delete(zipName(old));
+    }
   }
-  if (name !== "release.json") return text("Not found", 404);
+  return text(`Stored ${name}`, 200);
+}
 
-  // Merges close together can finish out of order: never go back a version.
-  const release = await request.json();
-  const version = release.package.versions[0].version;
-  const current = await env.FILES.get("release.json", "json");
-  if (current && compare(version, current.package.versions[0].version) < 0) {
-    return text(`Kept the newer ${current.package.versions[0].version}`, 200);
-  }
-  await env.FILES.put("release.json", JSON.stringify(release));
-
-  const { keys } = await env.FILES.list({ prefix: "kicad-mcp-plugin-" });
-  const versions = keys.map((key) => ZIP.exec(key.name)?.[1]).filter((v) => v && v !== version);
-  versions.sort(compare).reverse();
-  for (const old of versions.slice(KEEP - 1)) await env.FILES.delete(zipName(old));
-  return text(`KiCad now offers ${version}`, 200);
+/** The versions KiCad can be offered, newest first. */
+async function versions(env) {
+  const { keys } = await env.FILES.list({ prefix: "release-" });
+  return keys.map((key) => RELEASE.exec(key.name)[1]).sort(compare).reverse();
 }
 
 const zipName = (version) => `kicad-mcp-plugin-${version}.zip`;

@@ -168,11 +168,13 @@ jobs:
           path: plugin
       - name: Upload the plugin for KiCad's Plugin and Content Manager
         run: |
-          python3 packaging/build_release.py plugin/*.zip release.json
+          zip=$(basename plugin/*.zip .zip)
+          release=release-${zip#kicad-mcp-plugin-}.json
+          python3 packaging/build_release.py plugin/*.zip "$release"
           token=$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=kicad-mcp-downloads" | jq -r .value)
-          # The zip first: KiCad may ask for it as soon as release.json is there.
-          for file in plugin/*.zip release.json; do
+          # The zip first: KiCad may ask for it as soon as the release is there.
+          for file in plugin/*.zip "$release"; do
             curl -sS --fail-with-body --retry 3 -H "Authorization: Bearer $token" \
               -T "$file" "$DOWNLOADS/upload/$(basename "$file")"
           done

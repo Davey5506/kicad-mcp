@@ -48,7 +48,7 @@ function setUp() {
     const auth = await token();
     const plugin = { name: "KiCad MCP", author: { name: "me" }, versions: [{ version }] };
     await call("PUT", `upload/kicad-mcp-plugin-${version}.zip`, auth, `zip ${version}`);
-    return call("PUT", "upload/release.json", auth, JSON.stringify({ timestamp: 5, package: plugin }));
+    return call("PUT", `upload/release-${version}.json`, auth, JSON.stringify({ timestamp: 5, package: plugin }));
   };
   return { files, call, release };
 }
@@ -91,11 +91,16 @@ test("only a release run of this repository can upload", async () => {
   assert.equal(files.size, 0);
 });
 
-test("an older run does not replace a newer version, and old zips go", async () => {
+test("the highest version is offered, whichever run finishes last", async () => {
+  const { call, release } = setUp();
+  for (const version of ["0.1.9", "0.1.10", "0.1.8"]) await release(version);
+  const repository = await (await call("GET", "secret/repository.json")).json();
+  assert.equal(repository.packages.url, "https://example.com/secret/packages-0.1.10.json");
+});
+
+test("old versions are deleted", async () => {
   const { files, release } = setUp();
-  for (const version of ["0.1.8", "0.1.9", "0.1.10", "0.1.11", "0.1.7"]) await release(version);
-  assert.equal(JSON.parse(files.get("release.json")).package.versions[0].version, "0.1.11");
-  await release("0.1.12");
-  const zips = [...files.keys()].filter((name) => name.endsWith(".zip")).sort();
-  assert.deepEqual(zips, [10, 11, 12].map((n) => `kicad-mcp-plugin-0.1.${n}.zip`));
+  for (let run = 1; run <= 32; run++) await release(`0.1.${run}`);
+  assert.equal(files.size, 60);
+  for (const run of [1, 2]) assert.ok(!files.has(`kicad-mcp-plugin-0.1.${run}.zip`));
 });

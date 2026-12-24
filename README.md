@@ -44,6 +44,7 @@ what they draw. They have not been tried on Windows or with KiCad 9.
 | `move_footprints` | Move, rotate or flip parts, by absolute position or by an offset. |
 | `arrange_footprints` | Lay parts out in a grid, row or column. |
 | `add_tracks` | Route a net as straight segments through given points. |
+| `move_labels` | Move the reference texts of parts, by default every one that touches something to a clear place. |
 | `add_routes` | Route several paths of any nets, with vias, as one step. |
 | `add_via` | Add a through via on a net. |
 | `delete_routing` | Remove tracks and vias by net, layer, area or points on them. |

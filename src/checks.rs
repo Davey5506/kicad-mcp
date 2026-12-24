@@ -111,6 +111,16 @@ pub fn stage(
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        if src
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().ends_with("-lib-table"))
+        {
+            // The copy has no libraries in it, so point to the project's own.
+            let table = std::fs::read_to_string(&src)?;
+            let home = project_dir.to_string_lossy().replace('\\', "/");
+            std::fs::write(&dst, table.replace("${KIPRJMOD}", &home))?;
+            continue;
+        }
         std::fs::copy(&src, &dst)?;
     }
     let board = work_dir.join(board_name);
@@ -680,6 +690,9 @@ mod tests {
         );
         assert!(work.join("sheets/sub.kicad_sch").is_file());
         assert!(work.join("demo.kicad_dru").is_file() && work.join("fp-lib-table").is_file());
+        // Its libraries are not copied, so the table points to the project.
+        let table = std::fs::read_to_string(work.join("fp-lib-table")).unwrap();
+        assert!(!table.contains("KIPRJMOD"), "{table}");
         assert!(!work.join("proj-backups").exists() && !work.join("notes.txt").exists());
     }
 

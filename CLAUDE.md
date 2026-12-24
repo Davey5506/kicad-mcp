@@ -87,3 +87,8 @@ It copies every stock footprint and checks that only the holes changed.
 
 * `tracks.rs` plans tracks, vias and deletions; `route.rs` is for schematic wires. `shape.rs` holds the real copper of a pad (offset, rounding, custom shapes). Cut corners and slanted pads are not modelled, so only their `core` counts as a certain short.
 * `demo_existing_tracks_plan_without_shorts` plans every straight track of KiCad's demo boards again. The 3 it flags on `tiny_tapeout` are real contacts with no-connect pads. Run it when `tracks.rs` or `shape.rs` changes.
+
+## Silkscreen
+
+* `labels.rs` finds clear places for reference texts. Text areas are estimates on the wide side; `run_drc` has the last word. It judges parts by `Footprint.body` (pads and fab outline), because a courtyard can include room kept free, such as for an antenna.
+* A rule check runs on a copy of the project without its libraries, so `checks::stage` points `${KIPRJMOD}` in the library tables to the real project.

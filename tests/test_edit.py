@@ -160,6 +160,17 @@ def test_turned_footprints_keep_exact_points(turn, end):
     assert (line.end.x - 1_000_000, line.end.y - 2_000_000) == end
 
 
+def test_label_op_moves_only_the_reference_text():
+    fp = _footprint("u1")
+    op = {"op": "label", "uuid": "u1", "reference": "R1", "x_nm": 3_000_000, "y_nm": 4_000_000, "rotation_deg": 90.0}
+    done = apply_ops(FakeBoard({"u1": fp}), [{**op, "size_nm": 800_000, "thickness_nm": 120_000}])
+    text = fp.reference_field.text
+    assert done == {"labels": 1}
+    assert (text.position.x, text.position.y, text.attributes.angle) == (3_000_000, 4_000_000, 90)
+    assert (text.attributes.size.y, text.attributes.stroke_width) == (800_000, 120_000)
+    assert (fp.position.x, fp.position.y) == (0, 0)
+
+
 def test_apply_ops_uses_kipy_types():
     from kipy.proto.board.board_types_pb2 import BoardLayer
 

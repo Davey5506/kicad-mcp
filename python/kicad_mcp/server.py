@@ -40,7 +40,7 @@ is more: narrow the call with filter or area before raising limit. Ask for the
 part of a large board you are working on, not all of it.
 
 Edits (`move_footprints`, `arrange_footprints`, `add_tracks`, `add_routes`, `add_via`,
-`delete_routing`, `set_locked`, `add_zone`, `edit_zone`, `delete_zone`) work in
+`delete_routing`, `set_locked`, `add_zone`, `edit_zone`, `delete_zone`, `move_labels`) work in
 millimetres on the live board. Each one
 is checked first and applied as a single step the user can undo with Ctrl+Z in
 KiCad. Use dry_run=true to show the user a plan and its warnings before a large
@@ -109,6 +109,16 @@ class Move(BaseModel):
     rotation_deg: float | None = Field(None, description="New rotation in degrees, counterclockwise")
     rotate_by_deg: float | None = Field(None, description="Turn by this many degrees")
     side: Literal["top", "bottom"] | None = Field(None, description="Board side")
+
+
+class LabelMove(BaseModel):
+    """A part's reference text. Without a position, it goes to the nearest clear place."""
+
+    reference: str = Field(description="The part whose label to move, such as R12")
+    x_mm: float | None = Field(None, description="Centre of the text on the board")
+    y_mm: float | None = Field(None, description="Centre of the text on the board")
+    rotation_deg: float | None = Field(None, description="Only with a position")
+    size_mm: float | None = Field(None, description="New letter height and width")
 
 
 class Route(BaseModel):
@@ -408,6 +418,16 @@ def create_server(link: Link | None = None, preload: bool = True) -> MCPServer:
         """Move, rotate or flip footprints. Positions are in mm in KiCad's board coordinates
         (Y grows downward). Warns about courtyard overlaps and parts off the board."""
         request = {"kind": "move", "moves": [m.model_dump(exclude_none=True) for m in moves]}
+        return edit(request, dry_run)
+
+    @server.tool(title="Move labels", annotations=EDIT)
+    def move_labels(labels: list[LabelMove] | None = None, dry_run: bool = False) -> dict[str, Any]:
+        """Move the reference texts of parts on the silkscreen, such as R12. Without labels, every
+        one that touches a pad, other silkscreen or the board's edge goes to the nearest clear place.
+        This clears most silk_overlap and silk_over_copper warnings of run_drc."""
+        request: dict[str, Any] = {"kind": "labels"}
+        if labels is not None:
+            request["labels"] = [m.model_dump(exclude_none=True) for m in labels]
         return edit(request, dry_run)
 
     @server.tool(title="Arrange footprints", annotations=EDIT)

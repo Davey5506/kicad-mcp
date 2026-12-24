@@ -175,16 +175,37 @@ fn flatten(start: Pt, mid: Pt, end: Pt) -> Vec<(Pt, Pt)> {
     (0..ARC_STEPS).map(|i| (at(i), at(i + 1))).collect()
 }
 
-/// Whether the items form one closed line: every end meets exactly one other end.
+/// Whether the items form one closed line: exactly two of them meet at every point.
 fn closed(items: &[&EdgeItem]) -> bool {
-    let ends: Vec<Pt> = items.iter().filter_map(|i| i.ends).flatten().collect();
+    let ends: Vec<[Pt; 2]> = items.iter().filter_map(|i| i.ends).collect();
     if ends.is_empty() {
         return items.len() == 1; // a rectangle, circle or polygon
     }
-    ends.len() == 2 * items.len()
-        && ends
-            .iter()
-            .all(|p| ends.iter().filter(|q| dist(*p, **q) <= JOIN_MM).count() == 2)
+    // Ends that belong together, each with the number of items that leave from there.
+    let mut points: Vec<(Vec<Pt>, usize)> = Vec::new();
+    for [a, b] in &ends {
+        // Imported outlines can hold pieces shorter than the gap allowed here: they only join.
+        let short = dist(*a, *b) <= JOIN_MM;
+        for group in if short {
+            vec![vec![*a, *b]]
+        } else {
+            vec![vec![*a], vec![*b]]
+        } {
+            let near = |(have, _): &(Vec<Pt>, usize)| {
+                have.iter()
+                    .any(|p| group.iter().any(|q| dist(*p, *q) <= JOIN_MM))
+            };
+            let (joined, mut rest): (Vec<_>, Vec<_>) = points.into_iter().partition(near);
+            let mut all = (group, usize::from(!short));
+            for (have, count) in joined {
+                all.0.extend(have);
+                all.1 += count;
+            }
+            rest.push(all);
+            points = rest;
+        }
+    }
+    ends.len() == items.len() && points.iter().all(|p| p.1 == 2)
 }
 
 /// Splits the drawn items into closed shapes by their touching ends.
@@ -694,6 +715,24 @@ mod tests {
             assert!(p.errors[0].contains("tidy"), "{:?}", p.errors);
             assert!(p.ops.is_empty());
         }
+    }
+
+    #[test]
+    fn tiny_pieces_of_an_imported_outline_are_fine() {
+        let edges = [
+            line("a", (100.0, 100.0), (130.0, 100.0)),
+            line("b", (130.0, 100.0), (130.0, 130.0)),
+            line("t", (130.0, 130.0), (129.992, 130.0)),
+            line("c", (129.992, 130.0), (100.0, 130.0)),
+            line("d", (100.0, 130.0), (100.0, 100.0)),
+            square("h", 110.0, 110.0, 5.0),
+        ];
+        let p = run(
+            &board(&edges.concat()),
+            json!({"width_mm": 40, "height_mm": 40, "replace": true}),
+        );
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        assert_eq!(p.ops[0]["uuids"].as_array().unwrap().len(), 5);
     }
 
     #[test]

@@ -159,6 +159,19 @@ def test_apply_ops_stops_when_an_item_to_delete_is_gone():
     assert board.calls == [("get", ["x"])]
 
 
+def test_apply_ops_deletes_without_the_check_on_kicad_9():
+    from kipy.errors import ApiError
+    from kipy.proto.common.envelope_pb2 import ApiStatusCode
+
+    board = FakeBoard({})
+
+    def unsupported(ids):
+        raise ApiError("no handler", code=ApiStatusCode.AS_UNHANDLED)
+
+    board.get_items_by_id = unsupported
+    assert apply_ops(board, [{"op": "delete", "uuids": ["x"]}]) == {"deleted": 1}
+
+
 def test_apply_ops_stops_when_a_part_is_gone():
     with pytest.raises(RuntimeError, match="no longer has R5"):
         apply_ops(FakeBoard({}), [{"op": "lock", "uuid": "x", "reference": "R5", "locked": True}])

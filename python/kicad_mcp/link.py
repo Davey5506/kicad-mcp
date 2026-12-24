@@ -155,6 +155,22 @@ def _flip(board: Any, fp: Any, op: dict[str, Any]) -> Any:
     return flipped[0]
 
 
+def _check_present(board: Any, uuids: list[str]) -> None:
+    """Fails when an item to delete is gone: KiCad skips ids it does not know without saying so."""
+    from kipy.errors import ApiError
+    from kipy.proto.common.envelope_pb2 import ApiStatusCode
+    from kipy.proto.common.types import KIID
+
+    try:
+        found = {i.id.value for i in board.get_items_by_id([KIID(value=u) for u in uuids])}
+    except ApiError as exc:
+        if exc.code == ApiStatusCode.AS_UNHANDLED:
+            return  # KiCad 9 cannot look items up by id
+        raise
+    if not found.issuperset(uuids):
+        raise RuntimeError("the items to delete are no longer on the board. Read it again and retry.")
+
+
 def apply_ops(board: Any, ops: list[dict[str, Any]]) -> dict[str, int]:
     """Carries out a plan from the Rust core on a kipy board, inside a commit
     the caller opened. Each op already holds KiCad's units and ids."""
@@ -202,10 +218,7 @@ def apply_ops(board: Any, ops: list[dict[str, Any]]) -> dict[str, int]:
 
     for op in ops:
         if op["op"] == "delete":
-            # KiCad skips ids it does not know without saying so.
-            here = {i.id.value for i in board.get_items_by_id([KIID(value=u) for u in op["uuids"]])}
-            if not here.issuperset(op["uuids"]):
-                raise RuntimeError("the items to delete are no longer on the board. Read it again and retry.")
+            _check_present(board, op["uuids"])
             board.remove_items_by_id([KIID(value=u) for u in op["uuids"]])
             done["deleted"] += len(op["uuids"])
 

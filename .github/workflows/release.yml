@@ -177,6 +177,6 @@ jobs:
             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=kicad-mcp-downloads" | jq -r .value)
           # The zip first: KiCad may ask for it as soon as the release is there.
           for file in plugin/*.zip "$release"; do
-            curl -sS --fail-with-body --retry 3 -H "Authorization: Bearer $token" \
+            curl -sS --fail-with-body --retry 3 --retry-all-errors -H "Authorization: Bearer $token" \
               -T "$file" "$DOWNLOADS/upload/$(basename "$file")"
           done

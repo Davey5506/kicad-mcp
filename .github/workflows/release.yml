@@ -2,9 +2,10 @@ name: Release
 
 # Builds one wheel per platform (abi3, so one wheel fits every Python version)
 # and packs them into the zip that KiCad installs as a plugin. Run it by hand
-# to get both as artifacts, or push a tag such as v0.2.0 to attach them to a
-# GitHub release. Every pull request and every push to main builds them too,
-# without releasing, unless it changes only documentation.
+# to get both as artifacts. Every push to main attaches them to a new GitHub
+# release, numbered by the run (v0.1.57), and so does a tag such as v0.2.0.
+# Pull requests build and test them without releasing. Changes to documentation
+# alone do nothing.
 on:
   workflow_dispatch:
   pull_request:
@@ -40,10 +41,16 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      # Turns 0.1.0 into 0.1.0+g1234567; build_plugin.py explains why.
-      - name: Add the commit to the version
+      # Turns 0.1.0 into 0.1.57+g1234567 in run 57, so that each release has
+      # its own version. A tag keeps the version it names. build_plugin.py
+      # explains the commit part.
+      - name: Add the run and the commit to the version
         shell: bash
         run: |
+          if [ "$GITHUB_REF_TYPE" != tag ]; then
+            sed -i.bak -E "s/^version = \"([0-9]+\.[0-9]+)\.[0-9]+\"/version = \"\1.${GITHUB_RUN_NUMBER}\"/" pyproject.toml
+            grep "^version = .*\.${GITHUB_RUN_NUMBER}\"" pyproject.toml
+          fi
           sed -i.bak -E "s/^version = \"([^\"]+)\"/version = \"\1+g${GITHUB_SHA::7}\"/" pyproject.toml
           grep '^version = .*+g' pyproject.toml
       - uses: PyO3/maturin-action@v1
@@ -106,7 +113,7 @@ jobs:
 
   release:
     needs: check-plugin
-    if: startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -122,8 +129,19 @@ jobs:
           merge-multiple: true
           skip-decompress: true
           path: dist
+      - name: Read the version from the plugin's name
+        id: version
+        run: |
+          zip=$(basename dist/kicad-mcp-plugin-*.zip .zip)
+          echo "tag=v${zip#kicad-mcp-plugin-}" >> "$GITHUB_OUTPUT"
       - uses: softprops/action-gh-release@v3
         with:
+          # A pushed tag is used as it is; a push to main makes its own.
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || steps.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          # Merges close together can finish out of order: the highest version
+          # is the latest, not the last to finish.
+          make_latest: legacy
           files: |
             dist/*.whl
             dist/*.zip

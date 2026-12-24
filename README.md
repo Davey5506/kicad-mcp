@@ -297,10 +297,14 @@ pytest                     # Python layer, no KiCad needed
 
 ### Release
 
-Set the new version in `pyproject.toml` and `Cargo.toml`, merge, then push a
-matching tag such as `v0.2.0`. The Release workflow builds the wheels, packs
-them into the plugin zip, installs that zip the way KiCad does on Windows,
-macOS and Linux, and attaches everything to a GitHub release.
+Every merge to `main` that changes more than documentation makes a release. The
+Release workflow builds the wheels, packs them into the plugin zip, installs
+that zip the way KiCad does on Windows, macOS and Linux, and attaches everything
+to a GitHub release. The last part of the version is the number of the workflow
+run, such as `v0.1.57`. Pull requests run the same build without releasing.
+
+To move to a new minor version, set it in `pyproject.toml` and `Cargo.toml`, such
+as `0.2.0`, and merge.
 
 ## Layout
 

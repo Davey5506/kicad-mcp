@@ -192,14 +192,14 @@ nothing to run in a terminal.
 
 1. Add the repository URL to KiCad:
    1. Get the URL from the owner of this repository. It looks like this, with a
-      secret key in place of `<LINK_KEY>`:
+      secret key in place of `<key>`:
 
       ```
-      https://kicad.davidkennedy.us/<LINK_KEY>/repository.json
+      https://kicad.davidkennedy.us/<key>/repository.json
       ```
 
       Keep it private: anyone who has it can download the plugin. The owner
-      finds the key [at Cloudflare](#repository-url).
+      sets up the keys [at Cloudflare](#repository-url).
    2. In KiCad's project manager, open the **Plugin and Content Manager** and
       click **Manage...**.
    3. Click **+**, paste the whole URL and click **OK**. **KiCad MCP** appears in
@@ -347,11 +347,23 @@ To change the Worker, edit `worker.mjs`, run
 
 KiCad cannot sign in to a private repository, so the URL it downloads from holds
 a secret key instead:
-`https://kicad.davidkennedy.us/<LINK_KEY>/repository.json`.
-The key is the variable `LINK_KEY` in the settings of the Worker
-`kicad-mcp-downloads` at Cloudflare. Never write it in this repository. Change it
-to cut off everyone who has the old URL; whoever should still get updates then
-has to add the new one in KiCad.
+`https://kicad.davidkennedy.us/<key>/repository.json`.
+The keys are variables of the Worker `kicad-mcp-downloads` at Cloudflare: under
+**Workers & Pages**, open the Worker, then **Settings > Variables and Secrets**.
+Never write a key in this repository.
+
+`LINK_KEY` is the first key. Every other person can have their own:
+
+* **Add someone:** make a random key, such as with
+  `[guid]::NewGuid().ToString("N")` in PowerShell. Add it as a variable named
+  `LINK_KEY_` and the person's name, such as `LINK_KEY_ANNA`, and select
+  **Deploy**. Send them the URL with their key in it. Cloudflare hides the value
+  of a variable of type **Secret** after that, so copy the URL first.
+* **Remove someone:** delete their variable and select **Deploy**. Their KiCad
+  gets no more updates, and nobody else notices. The plugin they have installed
+  keeps working.
+
+A key may hold letters, digits, `-` and `_`.
 
 ## Layout
 

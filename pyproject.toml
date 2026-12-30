@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "kicad-mcp"
-version = "0.1.0" # major.minor.fix; releases count the fixes up from here, see README.md
+version = "0.2.0" # major.minor.fix; releases count the fixes up from here, see README.md
 description = "MCP server that drives a live KiCad 9/10 instance. Python interface, Rust core."
 readme = "README.md"
 requires-python = ">=3.11"

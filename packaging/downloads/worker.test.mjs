@@ -31,7 +31,7 @@ async function token(changes = {}, signer = github) {
   return `${signed}.${encode(await crypto.subtle.sign(rsa, signer.privateKey, Buffer.from(signed)))}`;
 }
 
-function setUp() {
+function setUp(keys = { LINK_KEY: "secret" }) {
   const files = new Map();
   const FILES = {
     put: async (name, body) => void files.set(name, await new Response(body).text()),
@@ -42,7 +42,7 @@ function setUp() {
   const call = (method, path, auth, body) =>
     worker.fetch(
       new Request(`https://example.com/${path}`, { method, body, headers: auth ? { authorization: `Bearer ${auth}` } : {} }),
-      { FILES, LINK_KEY: "secret" },
+      { FILES, ...keys },
     );
   const release = async (version) => {
     const auth = await token();
@@ -69,6 +69,33 @@ test("nothing is served without the secret", async () => {
   await release("0.1.57");
   for (const path of ["", "repository.json", "wrong/repository.json", "upload/repository.json", "undefined/repository.json"]) {
     assert.equal((await call("GET", path)).status, 404, path);
+  }
+});
+
+test("each person's key works until it is removed", async () => {
+  const keys = { LINK_KEY: "secret", LINK_KEY_ANNA: "annas", LINK_KEY_BEN: "bens" };
+  const { call, release } = setUp(keys);
+  await release("0.1.57");
+  const status = async (key) => (await call("GET", `${key}/repository.json`)).status;
+  for (const key of ["secret", "annas", "bens"]) assert.equal(await status(key), 200, key);
+
+  // Everything KiCad fetches next carries the same person's key.
+  const repository = await (await call("GET", "annas/repository.json")).json();
+  assert.equal(repository.packages.url, "https://example.com/annas/packages-0.1.57.json");
+  const { packages } = await (await call("GET", "annas/packages-0.1.57.json")).json();
+  assert.equal(packages[0].versions[0].download_url, "https://example.com/annas/kicad-mcp-plugin-0.1.57.zip");
+
+  delete keys.LINK_KEY_ANNA;
+  assert.equal(await status("annas"), 404);
+  assert.equal((await call("GET", "annas/kicad-mcp-plugin-0.1.57.zip")).status, 404);
+  for (const key of ["secret", "bens"]) assert.equal(await status(key), 200, key);
+});
+
+test("empty and unrelated variables are not keys", async () => {
+  const { call, release } = setUp({ LINK_KEY: "", LINK_KEY_ANNA: "", LINK_KEYS: "a", OTHER: "b" });
+  await release("0.1.57");
+  for (const key of ["", "a", "b", "LINK_KEY_ANNA", "undefined"]) {
+    assert.equal((await call("GET", `${key}/repository.json`)).status, 404, key);
   }
 });
 

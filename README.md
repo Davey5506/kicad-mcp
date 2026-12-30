@@ -352,7 +352,9 @@ The keys are variables of the Worker `kicad-mcp-downloads` at Cloudflare: under
 **Workers & Pages**, open the Worker, then **Settings > Variables and Secrets**.
 Never write a key in this repository.
 
-`LINK_KEY` is the first key. Every other person can have their own:
+`LINK_KEY` is the first key, and everyone who got the URL before there were
+separate keys shares it. To cut one of them off, give the others their own keys,
+then change `LINK_KEY`. Everyone else can have their own:
 
 * **Add someone:** make a random key, such as with
   `[guid]::NewGuid().ToString("N")` in PowerShell. Add it as a variable named

@@ -36,6 +36,7 @@ def test_fixes_count_up_from_the_version_in_pyproject(tmp_path):
         subprocess.run(["git", *user, *args], cwd=tmp_path, check=True, capture_output=True)
 
     def commit(file, text):
+        (tmp_path / file).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / file).write_text(text)
         git("add", ".")
         git("commit", "-m", file)
@@ -45,6 +46,7 @@ def test_fixes_count_up_from_the_version_in_pyproject(tmp_path):
     assert commit("pyproject.toml", 'version = "0.1.0"\n') == "0.1.0"
     assert commit("a.py", "1") == "0.1.1"
     assert commit("README.md", "documentation") == "0.1.1"
+    assert commit(".github/workflows/release.yml", "on: push") == "0.1.1"
     assert commit("pyproject.toml", 'version = "0.1.0"\nname = "x"\n') == "0.1.2"
     # A merged branch counts once, and one that sets the version starts from it.
     git("checkout", "-b", "fix")

@@ -4,9 +4,9 @@
 
 pyproject.toml holds the version of the last major or minor change. The commit
 that sets it is released as that version, and each later commit on main that
-changes more than documentation adds one to z. Counting commits instead of
-looking up the last release gives merges close together different versions.
-Needs the full git history.
+changes more than documentation and .github adds one to z. Counting commits
+instead of looking up the last release gives merges close together different
+versions. Needs the full git history.
 """
 
 import re
@@ -14,8 +14,8 @@ import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).parent.parent
-# The same files as paths-ignore in .github/workflows/release.yml.
-DOCS = (":(exclude)*.md", ":(exclude)LICENSE")
+# The same files as paths-ignore of the push trigger in .github/workflows/release.yml.
+NO_RELEASE = (":(exclude)*.md", ":(exclude)LICENSE", ":(exclude).github")
 
 
 def release_version(root: Path) -> str:
@@ -31,7 +31,7 @@ def release_version(root: Path) -> str:
     x, y, z = map(int, found.groups())
     # --first-parent: a merge counts once, however many commits it brings.
     set_in = git("log", "--first-parent", "-1", "--format=%H", '-G^version = "', "--", "pyproject.toml")
-    later = git("rev-list", "--count", "--first-parent", f"{set_in}..HEAD", "--", ".", *DOCS)
+    later = git("rev-list", "--count", "--first-parent", f"{set_in}..HEAD", "--", ".", *NO_RELEASE)
     return f"{x}.{y}.{z + int(later)}"
 
 

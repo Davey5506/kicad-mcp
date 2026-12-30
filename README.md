@@ -317,6 +317,7 @@ Versions are `x.y.z`: major version, minor version and bug fix revision.
 * **New feature:** set the next minor version in `pyproject.toml` and
   `Cargo.toml` in the same pull request, such as `0.2.0`.
 * **Major version:** the same, such as `1.0.0`.
+* **Only documentation or `.github`:** the version stays the same.
 
 `packaging/release_version.py` prints the version of the checked-out commit. The
 numbering started again at `0.1.0` in December 2026. Builds before that count as

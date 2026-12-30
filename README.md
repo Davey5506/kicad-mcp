@@ -14,20 +14,8 @@ An MCP server that lets Claude work with a **live** KiCad session, in the spirit
 
 See the [KiCad IPC API docs](https://dev-docs.kicad.org/en/apis-and-binding/ipc-api/for-addon-developers/).
 
-## Status
-
-| Step | What | State |
-| --- | --- | --- |
-| 1 | Scaffold Python shell, Rust core and the `status` tool | done |
-| 2 | Read schematic and board into one design model on startup | done |
-| 3 | Edit the live board, run DRC, ERC and exports | done |
-| 4 | KiCad 11 schematic source, packaging | done |
-| 5 | Create, edit and view schematics | done |
-
-The board tools have not been tried against a live KiCad yet: the tests use a
-fake KiCad connection and KiCad's own demo projects. The schematic tools were
-checked with KiCad 10.0.9 on Linux, whose netlist, ERC and Schematic Editor read
-what they draw. They have not been tried on Windows or with KiCad 9.
+The connector has been used with KiCad 10.0.9 on Windows. On Linux only the
+schematic tools have been tried, and KiCad 9 has not been tried yet.
 
 ## Tools
 

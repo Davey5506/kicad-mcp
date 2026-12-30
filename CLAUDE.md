@@ -21,7 +21,7 @@ Python only moves data between Claude, KiCad and Rust. Any decision or computati
 
 ## Versions
 
-Releases are numbered `x.y.z`: major, minor, bug fix. A pull request that adds a feature sets the next minor version (`x.y+1.0`) in `pyproject.toml` and `Cargo.toml` (and `Cargo.lock`). A bug fix changes no version: the Release workflow counts `z` up. A new major version is the user's call.
+Releases are numbered `x.y.z`: major, minor, bug fix. A pull request that adds a feature sets the next minor version (`x.y+1.0`) in `pyproject.toml` and `Cargo.toml` (and `Cargo.lock`). A bug fix changes no version: the Release workflow counts `z` up. A merge that changes only documentation or `.github` makes no release. A new major version is the user's call.
 
 ## Checks before a PR
 

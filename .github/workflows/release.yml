@@ -4,7 +4,8 @@ name: Release
 # and packs them into the zip that KiCad installs as a plugin. Run it by hand
 # to get both as artifacts. Every push to main attaches them to a new GitHub
 # release, numbered by packaging/release_version.py. Pull requests build and
-# test them without releasing. Changes to documentation alone do nothing.
+# test them without releasing. Changes to documentation alone do nothing, and
+# changes to .github alone are only tested, in their pull request.
 #
 # KiCad cannot sign in to a private repository, so each release also goes to the
 # Cloudflare Worker in packaging/downloads, which offers it to KiCad.
@@ -16,9 +17,11 @@ on:
       - "LICENSE"
   push:
     branches: [main]
+    # Keep in step with NO_RELEASE in packaging/release_version.py.
     paths-ignore:
       - "**.md"
       - "LICENSE"
+      - ".github/**"
 
 permissions:
   contents: read

@@ -190,11 +190,24 @@ If you switch later, the option you set up last is the one Claude Desktop uses.
 One zip works on Windows, Linux (x86-64) and Apple silicon Macs. There is
 nothing to run in a terminal.
 
-1. In KiCad, open **Plugin and Content Manager > Manage...** and add the
-   download link. The link is secret, because KiCad cannot sign in to a private
-   repository: ask the owner for it.
-2. Pick **KiCad MCP** in the list of repositories, then **Install** the plugin
-   and **Apply Pending Changes**.
+1. Add the repository URL to KiCad:
+   1. Get the URL from the owner of this repository. It looks like this, with a
+      secret key in place of `<LINK_KEY>`:
+
+      ```
+      https://kicad.davidkennedy.us/<LINK_KEY>/repository.json
+      ```
+
+      Keep it private: anyone who has it can download the plugin. The owner
+      finds the key [at Cloudflare](#repository-url).
+   2. In KiCad's project manager, open the **Plugin and Content Manager** and
+      click **Manage...**.
+   3. Click **+**, paste the whole URL and click **OK**. **KiCad MCP** appears in
+      the list. If KiCad shows an error instead, check the URL for a missing or
+      wrong key.
+   4. Click **Save**.
+2. Back in the Plugin and Content Manager, pick **KiCad MCP** in the list of
+   repositories, then **Install** the plugin and **Apply Pending Changes**.
 3. Open **Preferences > Plugins** and turn on the KiCad API.
 4. Open a board in the PCB editor. KiCad now sets up the plugin's Python
    environment in the background. This needs the internet, because the
@@ -207,15 +220,16 @@ nothing to run in a terminal.
 Claude Desktop starts the server itself, from the plugin's environment, so the
 button is only for setup. Press it again after moving to a new KiCad version.
 
-Without the link, download `kicad-mcp-plugin-<version>.zip` from the
+Without the URL, download `kicad-mcp-plugin-<version>.zip` from the
 [releases](https://github.com/Davey5506/kicad-mcp/releases), do not unzip it,
-and use **Install from File...** in step 1 and 2 instead.
+and use **Install from File...** in the Plugin and Content Manager instead of
+steps 1 and 2.
 
 **Updates:** every merge to `main` shows up as an update in the Plugin and
 Content Manager. Quit Claude Desktop before you apply it, because Windows cannot
 replace files that are in use, then restart KiCad. A plugin that was installed
-from a file can be updated the same way once the link is added. KiCad only
-announces updates by itself after that first one.
+from a file can be updated the same way once the URL is added (step 1).
+KiCad only announces updates by itself after that first one.
 
 The plugin needs Python 3.11 or newer. If the button never appears, check which
 Python KiCad uses in **Preferences > Plugins**, then right-click the action
@@ -327,10 +341,17 @@ It uploads to the Worker's `workers.dev` address, because the bot protection of
 `davidkennedy.us` stops GitHub's machines.
 To change the Worker, edit `worker.mjs`, run
 `node --test packaging/downloads/worker.test.mjs` and deploy with
-`npx wrangler deploy` in that folder. The secret part of the link is the
-variable `LINK_KEY` in the Worker's settings at Cloudflare; the link is
+`npx wrangler deploy` in that folder.
+
+#### Repository URL
+
+KiCad cannot sign in to a private repository, so the URL it downloads from holds
+a secret key instead:
 `https://kicad.davidkennedy.us/<LINK_KEY>/repository.json`.
-Change `LINK_KEY` to cut off everyone who has the old link.
+The key is the variable `LINK_KEY` in the settings of the Worker
+`kicad-mcp-downloads` at Cloudflare. Never write it in this repository. Change it
+to cut off everyone who has the old URL; whoever should still get updates then
+has to add the new one in KiCad.
 
 ## Layout
 

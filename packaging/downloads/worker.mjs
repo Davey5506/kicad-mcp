@@ -1,9 +1,11 @@
 // The Cloudflare Worker that KiCad downloads the plugin from.
 //
-// KiCad cannot sign in anywhere, so the address holds a secret instead:
-//   GET /<LINK_KEY>/repository.json   the address to add in KiCad
-//   GET /<LINK_KEY>/packages-<version>.json   what repository.json points to
-//   GET /<LINK_KEY>/kicad-mcp-plugin-<version>.zip
+// KiCad cannot sign in anywhere, so the address holds a secret key instead:
+//   GET /<key>/repository.json   the address to add in KiCad
+//   GET /<key>/packages-<version>.json   what repository.json points to
+//   GET /<key>/kicad-mcp-plugin-<version>.zip
+// Each person can have their own key: LINK_KEY and every variable whose name
+// starts with LINK_KEY_, such as LINK_KEY_ANNA, holds one.
 // The Release workflow uploads with the identity token GitHub gives each run,
 // so there is no upload password to store or renew:
 //   PUT /upload/kicad-mcp-plugin-<version>.zip
@@ -31,10 +33,16 @@ export default {
     if (!name || rest.length) return text("Not found", 404);
     if (request.method === "PUT" && folder === "upload") return upload(request, env, name);
     const reading = request.method === "GET" || request.method === "HEAD";
-    if (!reading || !env.LINK_KEY || folder !== env.LINK_KEY) return text("Not found", 404);
+    if (!reading || !isKey(env, folder)) return text("Not found", 404);
     return download(env, name, `${url.origin}/${folder}`);
   },
 };
+
+/** Whether someone was given this key. An empty variable is nobody's key. */
+function isKey(env, key) {
+  const names = Object.keys(env).filter((name) => name === "LINK_KEY" || name.startsWith("LINK_KEY_"));
+  return key !== "" && names.some((name) => env[name] === key);
+}
 
 async function download(env, name, base) {
   if (ZIP.test(name)) {
